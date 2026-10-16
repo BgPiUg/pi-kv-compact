@@ -99,8 +99,12 @@ export function describeThreshold(t: Threshold, maxTokens: number, usage?: { tok
 		`${t.key}: compacts above ${fmt(t.at)} of ${fmt(t.window)} tokens (${pct(t.at, t.window)}); reserveTokens ${fmt(t.reserve)} from ${t.source}`,
 	];
 	if (usage?.tokens != null) lines.push(`context now: ${fmt(usage.tokens)} tokens (${pct(usage.tokens, t.window)})`);
-	if (t.reserve < maxTokens + 1024) {
-		lines.push(`warning: reserveTokens is below max_tokens + 1024 (${fmt(maxTokens + 1024)}): the hot summary has no room and pi's compaction runs instead`);
+	if (t.reserve < maxTokens + 1024 && t.window > maxTokens + 1024) {
+		const fits = Math.floor(((t.window - maxTokens - 1024) / t.window) * 100);
+		lines.push(
+			`warning: reserveTokens is below max_tokens + 1024 (${fmt(maxTokens + 1024)}): when pi compacts at this threshold the hot summary ` +
+				`has no room and pi's compaction runs instead; /hot-compact threshold ${fits}% or lower leaves room`,
+		);
 	}
 	return lines.join("\n");
 }

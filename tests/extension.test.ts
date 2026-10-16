@@ -418,7 +418,11 @@ describe("/hot-compact", () => {
 
 	it("threshold warns when the summary would not fit", async () => {
 		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 8000 } }));
-		assert.match(await run("threshold"), /warning: reserveTokens is below max_tokens \+ 1024/);
+		const out = await run("threshold");
+		assert.match(out, /warning: reserveTokens is below max_tokens \+ 1024 \(17,408\): when pi compacts at this threshold/);
+		assert.match(out, /\/hot-compact threshold 82% or lower leaves room/); // (100,000 - 17,408) / 100,000
+		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 17_408 } }));
+		assert.doesNotMatch(await run("threshold"), /warning/);
 	});
 
 	it("threshold N% writes the model override and keeps everything else", async () => {
