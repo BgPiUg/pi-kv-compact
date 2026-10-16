@@ -1,0 +1,116 @@
+/**
+ * The summary request: the captured payload with the new messages and a summary
+ * instruction appended, sent as a stream (a long summary would otherwise outlive
+ * the HTTP client's headers timeout), parsed into what the summary needs.
+ */
+
+export type ReasoningMode = "off" | "inherit";
+
+/**
+ * The payload pi sent last, plus `appended` and the instruction as a new user
+ * message. Everything before the appended messages is left byte-identical so the
+ * server can reuse its cache. `tool_choice` is removed: on Halogen "none" drops
+ * the tools from the rendered prompt and the prefix diverges at once.
+ */
+export function buildSummaryBody(
+	payload: any,
+	appended: any[],
+	instruction: string,
+	opts: { maxTokens: number; reasoning: ReasoningMode },
+): any {
+	const body: any = { ...payload };
+	body.messages = [...payload.messages, ...appended, { role: "user", content: instruction }];
+	body.stream = true;
+	body.stream_options = { include_usage: true };
+	delete body.tool_choice;
+	const capKeys = ["max_completion_tokens", "max_tokens"].filter((k) => k in body);
+	for (const k of capKeys.length > 0 ? capKeys : ["max_completion_tokens"]) body[k] = opts.maxTokens;
+	if (opts.reasoning === "off") reasoningOff(body);
+	return body;
+}
+
+/**
+ * Switch reasoning off in whichever dialect the payload uses. Whether that keeps the
+ * cache depends on the server's chat template: on llama.cpp with Spark only the
+ * generation prefix changed (the whole prompt was reused); on Halogen 0.18.3 either
+ * knob changes the prompt from token 32 on, so nothing is reused. Hence opt-in.
+ */
+function reasoningOff(body: any): void {
+	if ("reasoning_effort" in body) body.reasoning_effort = "none";
+	if (body.thinking && typeof body.thinking === "object") body.thinking = { type: "disabled" };
+	if ("enable_thinking" in body) body.enable_thinking = false;
+	if (body.chat_template_kwargs && "enable_thinking" in body.chat_template_kwargs) {
+		body.chat_template_kwargs = { ...body.chat_template_kwargs, enable_thinking: false };
+	}
+	if (body.reasoning && typeof body.reasoning === "object") body.reasoning = { ...body.reasoning, effort: "none" };
+}
+
+export interface SummaryOutcome {
+	text: string;
+	reasoningChars: number;
+	toolCalls: boolean;
+	finishReason?: string;
+	usage?: any;
+	timings?: any;
+	ms: number;
+}
+
+/** POST the body and read the SSE stream to the end. Throws on HTTP or stream errors. */
+export async function streamSummary(
+	url: string,
+	headers: Record<string, string>,
+	body: any,
+	signal?: AbortSignal,
+	fetchImpl: typeof fetch = fetch,
+): Promise<SummaryOutcome> {
+	const started = Date.now();
+	const res = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+	if (!res.ok || !res.body) {
+		const text = await res.text().catch(() => "");
+		throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
+	}
+	const out: SummaryOutcome = { text: "", reasoningChars: 0, toolCalls: false, ms: 0 };
+	const reader = res.body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	const handle = (line: string): boolean => {
+		if (!line.startsWith("data:")) return false;
+		const data = line.slice(5).trim();
+		if (data === "[DONE]") return true;
+		if (data.length === 0) return false;
+		const chunk = JSON.parse(data);
+		if (chunk.error) throw new Error(`stream error: ${JSON.stringify(chunk.error).slice(0, 300)}`);
+		const choice = chunk.choices?.[0];
+		const delta = choice?.delta ?? {};
+		if (typeof delta.content === "string") out.text += delta.content;
+		for (const field of ["reasoning_content", "reasoning", "reasoning_text"]) {
+			if (typeof delta[field] === "string") out.reasoningChars += delta[field].length;
+		}
+		if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) out.toolCalls = true;
+		if (choice?.finish_reason) out.finishReason = choice.finish_reason;
+		if (chunk.usage) out.usage = chunk.usage;
+		if (chunk.timings) out.timings = chunk.timings;
+		return false;
+	};
+	let done = false;
+	while (!done) {
+		const { value, done: eof } = await reader.read();
+		if (eof) break;
+		buffer += decoder.decode(value, { stream: true });
+		let newline: number;
+		while (!done && (newline = buffer.indexOf("\n")) >= 0) {
+			const line = buffer.slice(0, newline).replace(/\r$/, "");
+			buffer = buffer.slice(newline + 1);
+			done = handle(line);
+		}
+	}
+	if (!done && buffer.length > 0) handle(buffer.trim());
+	await reader.cancel().catch(() => undefined);
+	out.ms = Date.now() - started;
+	return out;
+}
+
+/** Prompt tokens the server reused: OpenAI's cached_tokens, else llama.cpp's timings.cache_n. */
+export function cachedTokens(outcome: SummaryOutcome): number {
+	return outcome.usage?.prompt_tokens_details?.cached_tokens ?? outcome.timings?.cache_n ?? 0;
+}

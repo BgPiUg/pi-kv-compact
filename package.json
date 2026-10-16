@@ -1,0 +1,21 @@
+{
+  "name": "pi-hot-compact",
+  "version": "0.1.0",
+  "description": "Pi compaction summaries that reuse the conversation's KV cache instead of re-sending it as text",
+  "keywords": ["pi-package", "compaction", "kv-cache", "llama.cpp"],
+  "author": "Doncho N. Gunchev <dgunchev@gmail.com>",
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": ["./extensions"]
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.2.0"
+  }
+}

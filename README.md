@@ -1,0 +1,107 @@
+# pi-hot-compact
+
+Compaction summaries for [pi](https://pi.dev/) that reuse the conversation's KV cache.
+
+Pi's own compaction serializes the conversation to text (`[User]: …`, `[Assistant tool calls]: …`,
+tool results cut to 2,000 characters, reasoning dropped) and sends it as one new message under a
+different system prompt. The server has never seen that prompt, so it processes all of it, and the
+summarizer sees a reduced copy of the session.
+
+This extension replays the last request pi sent instead, appends the messages since then and a
+summary instruction, and sends that. Everything before the appended messages is byte-identical to
+what the server just processed, so it resumes from its cache: only the appended tokens are new,
+and the model summarizes the full context it was working in, tool calls and reasoning included.
+
+Everything else stays pi's: when to compact, the cut point, the kept tail (`keepRecentTokens`),
+split turns, the compaction entry. Only the summary request changes.
+
+## Measured
+
+Three `read` turns (PRD.md, two pi docs), then a compaction, then a question only the summary can
+answer (2026-10-16):
+
+| Server | Context | Prompt tokens reused | Summary | Time |
+|---|---|---|---|---|
+| Halogen 0.18.3, Qwen 3.8 Flash Next | 28,051 | 28,029 of 28,288 (99%) | 1,161 tokens | 30 s |
+| llama.cpp, Spark X2.5 4B Q8_0 (n5-pro) | 30,620 | 30,619 of 30,873 (99%) | 1,294 tokens | 92 s |
+
+Both answered the follow-up correctly from the compacted context.
+
+Pi's default compaction on the same Spark session took about 70 s: its summary request had only
+1,379 input tokens, because every tool result is cut to 2,000 characters, so the summarizer saw the
+first 2,000 characters of PRD.md. At this size generation dominates both, and the hot path is not
+faster; what it buys is a summary of the full context. It should also win on time in long sessions,
+where pi's re-serialized text (hundreds of tool calls and results) has to be processed from
+scratch, but that is not measured yet.
+
+## Install
+
+Add the directory to `packages` in `~/.pi/agent/settings.json`, and set the trigger with pi's own
+per-model override. `reserveTokens` is what pi keeps free, so 25% of a 524,288 window compacts at
+75%, leaving room to write the summary:
+
+```json
+{
+  "packages": ["../../github/gunchev/pi-hot-compact"],
+  "compaction": {
+    "modelOverrides": {
+      "halogen-flash-server/halogen-qwen3.8-flash-next": { "reserveTokens": 131072 }
+    }
+  }
+}
+```
+
+Don't run it together with another extension that writes compaction summaries
+(`session_before_compact`), such as pi-ultra-compact: pi runs every handler, so each makes its
+own summary request, and the last one to return a summary wins.
+
+## Settings
+
+Under `"pi-hot-compact"` in `settings.json`:
+
+| Setting | Default | |
+|---|---|---|
+| `enabled` | `true` | `false` leaves every compaction to pi |
+| `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp with Spark it changed only the generation prefix (all reused) |
+| `max_tokens` | `16384` | Cap for reasoning plus summary. A summary that hits it is discarded and pi's compaction runs |
+
+`/hot-compact` shows the captured request, the encoder checks and the last compaction.
+
+## When it falls back to pi's compaction
+
+It returns nothing, and pi compacts as usual, when:
+
+- the compaction is overflow recovery (the context no longer fits, so neither would the replay);
+- no request was captured in this process: a fresh `pi -p` that compacts before its first request.
+  Pi also checks after each run, in the same process, so a session normally compacts at the end
+  of the run that crossed the trigger, while the cache is warm;
+- the model changed since the captured request, or its API is not `openai-completions`;
+- the context plus `max_tokens` does not fit the window;
+- a message since the captured request cannot be encoded (an image in a tool result, structured
+  reasoning details);
+- the summary request fails, calls a tool, hits `max_tokens` or comes back empty.
+
+Each fallback says why, in the UI or on stderr in `pi -p`.
+
+## How it stays exact
+
+- `before_provider_request` gives the exact JSON body of each agent request; the last one is kept.
+  Pi's own summarization requests are ignored.
+- Messages that end after it (`message_end`) are converted with pi's `convertToLlm` and encoded the
+  way pi-ai's openai-completions provider encodes them (`extensions/encode.ts`, default compat). The
+  tests compare that encoding with pi-ai's `convertMessages`, and at run time each encoding is
+  compared with what pi actually sends next; a difference is counted and reported once (it costs
+  cache reuse, not correctness).
+- `tool_choice` is removed: on Halogen `"none"` drops the tools from the rendered prompt.
+- Headers pi sent (`before_provider_headers`) are reused, so routing headers such as session
+  affinity send the summary to the same server slot. With several llama.cpp slots and no affinity,
+  the request can land on a slot without the cache.
+- Pi carries file lists over only from its own summaries, so the extension merges the previous
+  compaction's `readFiles`/`modifiedFiles` itself and appends them as pi does.
+
+## Development
+
+```sh
+npm install --ignore-scripts   # pi 1.2.0 as a dev dependency, for convertToLlm and the reference encoder
+npm test                       # node --test, Node 24 (TypeScript type stripping)
+```
