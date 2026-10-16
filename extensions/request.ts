@@ -20,8 +20,7 @@ export function buildSummaryBody(
 ): any {
 	const body: any = { ...payload };
 	body.messages = [...payload.messages, ...appended, { role: "user", content: instruction }];
-	body.stream = true;
-	body.stream_options = { include_usage: true };
+	body.stream = true; // pi streams too; stream_options is left as pi sent it (some servers take none)
 	delete body.tool_choice;
 	const capKeys = ["max_completion_tokens", "max_tokens"].filter((k) => k in body);
 	for (const k of capKeys.length > 0 ? capKeys : ["max_completion_tokens"]) body[k] = opts.maxTokens;

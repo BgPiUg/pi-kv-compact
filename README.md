@@ -64,13 +64,14 @@ own summary request, and the last one to return a summary wins.
 
 ## Settings
 
-Under `"pi-hot-compact"` in `settings.json`:
+Under `"pi-hot-compact"` in the global `~/.pi/agent/settings.json` (a project `.pi/settings.json`
+is not read for this block):
 
 | Setting | Default | |
 |---|---|---|
 | `enabled` | `true` | `false` leaves every compaction to pi |
 | `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp it changes only the generation prefix (all reused). See below for how it is switched off |
-| `max_tokens` | `16384` | Cap for reasoning plus summary. A summary that hits it is discarded and pi's compaction runs |
+| `max_tokens` | `16384` | Cap for reasoning plus summary, and no more than the model's own `maxTokens`. A summary that hits it is discarded and pi's compaction runs |
 | `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
 | `models` | | Per-model values of the settings above, keyed by `<provider>/<model id>` or a glob on it (`*`, `?`, case-insensitive) |
 
@@ -168,6 +169,8 @@ It returns nothing, and pi compacts as usual, when:
   of the run that crossed the trigger, while the cache is warm;
 - the captured request belongs to another session in this process (a subagent's);
 - the model or its provider changed since the captured request, or its API is not `openai-completions`;
+- pi added a system message since the captured request (tools were added or removed, for example by
+  an MCP server connecting): the captured request's tools and prompt start no longer apply;
 - the model's `compat` sets a flag that changes the encoding (`requiresThinkingAsText`,
   `requiresAssistantAfterToolResult`, `requiresToolResultName`,
   `requiresReasoningContentOnAssistantMessages`), or pi-ai detects one (the last, for a DeepSeek

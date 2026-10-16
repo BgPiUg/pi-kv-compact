@@ -182,6 +182,27 @@ describe("hot compaction", () => {
 		assert.equal(result?.compaction?.summary?.includes("## Goal"), true, c.messages.join("\n"));
 	});
 
+	it("caps the summary at the model's own maxTokens, as pi caps its requests", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		const small = { ...c, model: { ...c.model, maxTokens: 4096 } };
+		captureTurn(handlers, small);
+		const { impl, calls } = goodStream();
+		await hotCompact(compactEvent(), small, SETTINGS, impl);
+		assert.equal(summaryBody(calls).max_completion_tokens, 4096);
+	});
+
+	it("leaves stream_options as pi sent it, absent for a server that takes none", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		const { stream_options, ...without } = payload();
+		captureTurn(handlers, c, without);
+		const { impl, calls } = goodStream();
+		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.equal("stream_options" in summaryBody(calls), false);
+		assert.equal(summaryBody(calls).stream, true);
+	});
+
 	it("uses llama.cpp's timings.cache_n when usage has no cached_tokens", async () => {
 		const { handlers } = wire();
 		const c = ctx();
@@ -464,6 +485,12 @@ describe("falls back to pi's compaction", () => {
 		}));
 	it("without room for the summary", () =>
 		fallsBack(/no room/, (h, c) => (captureTurn(h, c), c), compactEvent({ preparation: { tokensBefore: 90_000 } })));
+	it("after pi changed the tools mid-conversation", () =>
+		fallsBack(/cannot encode message role system/, (h, c) => {
+			captureTurn(h, c);
+			h.get("message_end")!({ message: { role: "system", content: "", toolsAdded: [{ name: "mcp_x" }], timestamp: ts } }, c);
+			return c;
+		}));
 	it("for a message it cannot encode", () =>
 		fallsBack(/cannot encode/, (h, c) => {
 			captureTurn(h, c);

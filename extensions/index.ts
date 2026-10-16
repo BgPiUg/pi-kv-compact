@@ -448,7 +448,9 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
 	}
 	const prep = event.preparation;
-	if (prep.tokensBefore + settings.maxTokens + 1024 > (model.contextWindow ?? Infinity)) {
+	// No more than the model may write, as pi caps its own requests.
+	const maxTokens = model.maxTokens > 0 ? Math.min(settings.maxTokens, model.maxTokens) : settings.maxTokens;
+	if (prep.tokensBefore + maxTokens + 1024 > (model.contextWindow ?? Infinity)) {
 		return fallBack(ctx, "no room in the context window for the summary");
 	}
 
@@ -469,7 +471,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
 	const server = settings.reasoning === "off" ? await probeLlamaCpp(base, model.id, headers, fetchImpl, event.signal) : undefined;
 	const llamaCpp = server?.value ?? false;
-	const body = buildSummaryBody(payload, appended, instruction, { ...settings, llamaCpp });
+	const body = buildSummaryBody(payload, appended, instruction, { ...settings, maxTokens, llamaCpp });
 
 	let outcome;
 	try {
@@ -479,7 +481,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, `summary request failed (${error instanceof Error ? error.message : String(error)})`);
 	}
 	if (outcome.toolCalls) return fallBack(ctx, "the summary called a tool");
-	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit max_tokens (${settings.maxTokens})`);
+	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit max_tokens (${maxTokens})`);
 	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
 	if (!outcome.finishReason) return fallBack(ctx, "the summary stream ended without a finish_reason");
 	// pi-ai's mapStopReason takes "stop" and "end" as a normal stop.
