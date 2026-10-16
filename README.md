@@ -167,8 +167,8 @@ It returns nothing, and pi compacts as usual, when:
 - a message since the captured request cannot be encoded (an image in a tool result, structured
   reasoning details, a user image pi would not send because the model takes no images or
   `images.blockImages` is on);
-- the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 turns
-  it off), calls a tool, hits `max_tokens` or comes back empty;
+- the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 or
+  `"disabled"` turns it off), calls a tool, hits `max_tokens` or comes back empty;
 - anything else goes wrong (an unexpected error).
 
 Each fallback says why, in the UI or on stderr in `pi -p`.

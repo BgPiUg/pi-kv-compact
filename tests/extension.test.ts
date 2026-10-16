@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
 import { FALLBACK_ENTRY, parseThreshold, sessionStats } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
-import piHotCompact, { hotCompact, isLlamaCpp, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
+import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, dropRetriedFailures: true };
 const ts = 1_792_000_000_000;
@@ -352,6 +352,29 @@ describe("hot compaction", () => {
 			"x-model": "1",
 			authorization: "Bearer k",
 		});
+	});
+
+	it("lets a provider's own Authorization header win over its key, as pi's OpenAI client does", async () => {
+		const { handlers } = wire();
+		const c = ctx({ modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: { Authorization: "Bearer oauth" } }) } });
+		captureTurn(handlers, c);
+		const { impl, calls } = goodStream();
+		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.equal(calls[0].init.headers.authorization, "Bearer oauth");
+	});
+
+	it("reads httpIdleTimeoutMs as pi does, string forms included", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-idle-"));
+		try {
+			mkdirSync(join(cwd, ".pi"));
+			const cases: [any, number][] = [[600000, 600000], [0, 0], ["disabled", 0], [" Disabled ", 0], ["600000", 600000], ["0", 0], [1500.7, 1500], ["", 300000], ["soon", 300000], [-1, 300000]];
+			for (const [value, expected] of cases) {
+				writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ httpIdleTimeoutMs: value }));
+				assert.equal(idleTimeoutMs(cwd), expected, JSON.stringify(value));
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("ignores pi's own summarization requests when capturing", () => {

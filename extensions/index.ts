@@ -332,20 +332,23 @@ export async function isLlamaCpp(
 const PER_MESSAGE_HEADERS = new Set(["content-length", "host", "connection", "keep-alive", "transfer-encoding"]);
 
 /**
- * The summary request's headers: those of the captured request (pi's routing and
- * attribution headers), then the model's freshly resolved ones, which win, then its key.
- * Names are lower-cased so a captured `Content-Length` cannot survive as a duplicate.
+ * The summary request's headers: the model's key as a default, as the OpenAI client pi uses
+ * sets it, then the captured request's headers (pi's routing and attribution headers) without
+ * its credentials, then the model's freshly resolved ones, which win (a provider may
+ * authenticate with its own `Authorization` header). Names are lower-cased so a captured
+ * `Content-Length` cannot survive as a duplicate.
  */
 export function summaryHeaders(captured: Record<string, string | null>, auth: any): Record<string, string> {
 	const headers: Record<string, string> = { "content-type": "application/json" };
-	for (const source of [captured, auth.headers ?? {}]) {
+	if (auth.apiKey) headers.authorization = `Bearer ${auth.apiKey}`;
+	for (const [source, fresh] of [[captured, false], [auth.headers ?? {}, true]] as const) {
 		for (const [k, v] of Object.entries(source)) {
 			const name = k.toLowerCase();
+			if (!fresh && name === "authorization") continue; // possibly expired: only the fresh one counts
 			if (v === null || v === undefined) delete headers[name];
 			else headers[name] = String(v);
 		}
 	}
-	if (auth.apiKey) headers.authorization = `Bearer ${auth.apiKey}`;
 	for (const name of PER_MESSAGE_HEADERS) delete headers[name];
 	return headers;
 }
@@ -355,10 +358,17 @@ function imagesSent(ctx: any): boolean {
 	return Boolean(ctx?.model?.input?.includes?.("image")) && piSetting(ctx?.cwd ?? process.cwd(), ["images", "blockImages"]) !== true;
 }
 
-/** pi's `httpIdleTimeoutMs` (default 300 s; 0 turns it off), for the summary stream too. */
-function idleTimeoutMs(cwd: string): number {
-	const value = piSetting(cwd, ["httpIdleTimeoutMs"]);
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 300_000;
+/**
+ * pi's `httpIdleTimeoutMs`, read as pi's parseHttpIdleTimeoutMs reads it: a number of
+ * milliseconds or a string of one, "disabled" or 0 for no limit, 300 s when unset or invalid.
+ */
+export function idleTimeoutMs(cwd: string): number {
+	let value = piSetting(cwd, ["httpIdleTimeoutMs"]);
+	if (typeof value === "string") {
+		const text = value.trim();
+		value = text.toLowerCase() === "disabled" ? 0 : text.length > 0 ? Number(text) : undefined;
+	}
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 300_000;
 }
 
 /** The hot path; any error it did not expect falls back to pi's compaction too. */
