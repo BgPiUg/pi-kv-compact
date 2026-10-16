@@ -119,6 +119,7 @@ prompt, with it 98.6%. Measured on llama.cpp build 10819 (2026-10-16, ms-s1-max)
 | Ornith 1.5 35B-A3B (`reasoning_effort: "none"` alone still reasons) | 27,567 | 27,568 of 27,959 (98.6%) | 526 tokens, 11 s |
 | Laguna S 2.1 Q5_K_XL, no draft, `--reasoning-preserve` | 26,592 | 26,591 of 26,976 (98.6%) | 201 tokens, 10 s |
 | Laguna S 2.1, as above, a 235K-token pi session (117K Laguna tokens) | 116,758 | 116,757 of 117,142 (99.7%) | 1,540 tokens, 98 s |
+| Laguna S 2.1, the same session, pi's own compaction (not hot, for comparison) | 116,758 | 0 of 73,146 | 2,306 tokens, 251 s |
 
 Laguna's summaries were short and listed steps rather than content (the small session's
 summary did not name the product it had read about). Its DFlash draft does not load on upstream
