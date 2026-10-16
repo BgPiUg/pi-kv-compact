@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -135,10 +135,10 @@ describe("hot compaction", () => {
 		assert.equal(calls.length, 1);
 		assert.equal(calls[0].url, "http://server/v1/chat/completions");
 		const h = calls[0].init.headers;
-		assert.equal(h.Authorization, "Bearer k");
-		assert.equal(h["X-Model"], "1");
-		assert.equal(h["X-Session-Affinity"], "abc"); // routing headers pi sent are kept
-		assert.equal("X-Drop" in h, false);
+		assert.equal(h.authorization, "Bearer k");
+		assert.equal(h["x-model"], "1");
+		assert.equal(h["x-session-affinity"], "abc"); // routing headers pi sent are kept
+		assert.equal("x-drop" in h, false);
 
 		const body = JSON.parse(calls[0].init.body);
 		// The prefix the server cached is untouched; the reply and the instruction follow.
@@ -238,7 +238,7 @@ describe("hot compaction", () => {
 			calls.map((x) => x.url),
 			["http://server/v1/models", "http://server/v1/chat/completions"],
 		);
-		assert.equal(calls[0].init.headers.Authorization, "Bearer k", "the model list is asked with the model's credentials");
+		assert.equal(calls[0].init.headers.authorization, "Bearer k", "the model list is asked with the model's credentials");
 		const body = summaryBody(calls);
 		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
 		assert.equal(body.reasoning_effort, "none");
@@ -294,6 +294,21 @@ describe("hot compaction", () => {
 		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, failing), false);
 	});
 
+	it("remembers a definite answer, not a refused connection", async () => {
+		const { impl, calls } = sse([], 200);
+		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, impl), false); // 404
+		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, impl), false);
+		assert.equal(calls.length, 1);
+		let refused = 0;
+		const failing = (async () => {
+			refused++;
+			throw new Error("ECONNREFUSED");
+		}) as unknown as typeof fetch;
+		await isLlamaCpp("http://t/v1", "m1", {}, failing);
+		await isLlamaCpp("http://t/v1", "m1", {}, failing);
+		assert.equal(refused, 2);
+	});
+
 	it("asks to leave out retried call mistakes but keep real failures, unless turned off", async () => {
 		assert.match(RETRIED_FAILURES, /Record only the call that worked/);
 		assert.match(RETRIED_FAILURES, /failing tests or builds, timeouts and hangs/);
@@ -316,6 +331,27 @@ describe("hot compaction", () => {
 		assert.match(summaryInstruction(true, "the parser"), /begins with a summary of earlier, compacted work/);
 		assert.match(summaryInstruction(true, "the parser"), /Additional focus: the parser$/);
 		assert.doesNotMatch(summaryInstruction(false), /earlier, compacted/);
+	});
+
+	it("replays only the headers of the captured agent request, under the fresh credentials", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		handlers.get("before_provider_headers")!({ headers: { "X-Session-Affinity": "abc", Authorization: "Bearer stale", "Content-Length": "99999" } }, c);
+		handlers.get("before_provider_request")!({ payload: payload() }, c);
+		handlers.get("message_end")!({ message: finalReply }, c);
+		// pi's own summary (or another extension's, to another provider) fires the headers
+		// event too, but its payload is not an agent turn's: none of its headers are kept.
+		handlers.get("before_provider_headers")!({ headers: { "x-api-key": "other-provider", "X-Session-Affinity": "zzz" } }, c);
+		const summarizer = { model: "m9", messages: [{ role: "system", content: "You are a context summarization assistant." }, { role: "user", content: "x" }] };
+		handlers.get("before_provider_request")!({ payload: summarizer }, c);
+		const { impl, calls } = goodStream();
+		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.deepEqual(calls[0].init.headers, {
+			"content-type": "application/json",
+			"x-session-affinity": "abc",
+			"x-model": "1",
+			authorization: "Bearer k",
+		});
 	});
 
 	it("ignores pi's own summarization requests when capturing", () => {
@@ -351,6 +387,11 @@ describe("falls back to pi's compaction", () => {
 			captureTurn(h, c);
 			return { ...c, model: { ...c.model, id: "m2" } };
 		}));
+	it("after a switch to another provider serving the same model id", () =>
+		fallsBack(/model changed \(p1\/m1 → p2\/m1\)/, (h, c) => {
+			captureTurn(h, c);
+			return { ...c, model: { ...c.model, provider: "p2" } };
+		}));
 	it("for another API", () =>
 		fallsBack(/not openai-completions/, (h, c) => {
 			captureTurn(h, c);
@@ -364,6 +405,24 @@ describe("falls back to pi's compaction", () => {
 			h.get("message_end")!({ message: { role: "toolResult", toolCallId: "c9", content: [{ type: "image", data: "AA", mimeType: "image/png" }], isError: false, timestamp: ts } }, c);
 			return c;
 		}));
+	it("for a user image pi would not send: no image input, or images blocked", async () => {
+		const image = { role: "user", content: [{ type: "image", data: "AA", mimeType: "image/png" }], timestamp: ts };
+		const withImage = (over: any) => (h: Map<string, Function>, c: any) => {
+			captureTurn(h, c);
+			h.get("message_end")!({ message: image }, c);
+			return { ...c, ...over, model: { ...c.model, ...over.model } };
+		};
+		await fallsBack(/cannot encode an image/, withImage({ model: { input: ["text"] } }));
+		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-img-"));
+		try {
+			mkdirSync(join(cwd, ".pi"));
+			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ images: { blockImages: true } }));
+			resetState();
+			await fallsBack(/cannot encode an image/, withImage({ cwd, model: { input: ["text", "image"] } }));
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 	it("on an HTTP error", () => fallsBack(/HTTP 500/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([], 500)));
 	it("when the summary calls a tool", () =>
 		fallsBack(/called a tool/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { tool_calls: [{ index: 0, id: "t" }] }, finish_reason: "tool_calls" }] }, "[DONE]"])));
@@ -371,6 +430,30 @@ describe("falls back to pi's compaction", () => {
 		fallsBack(/hit max_tokens/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { content: "## Goal" }, finish_reason: "length" }] }, "[DONE]"])));
 	it("when the summary is empty", () =>
 		fallsBack(/came back empty/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { reasoning_content: "hmm" }, finish_reason: "stop" }] }, "[DONE]"])));
+	it("on an error it did not expect", () =>
+		fallsBack(/unexpected error \(registry down\)/, (h, c) => {
+			captureTurn(h, c);
+			return { ...c, modelRegistry: { getApiKeyAndHeaders: async () => Promise.reject(new Error("registry down")) } };
+		}));
+	it("when the server stops sending for pi's httpIdleTimeoutMs", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-idle-"));
+		try {
+			mkdirSync(join(cwd, ".pi"));
+			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ httpIdleTimeoutMs: 50 }));
+			const stalled = (async (_u: string, init: any) => {
+				const body = new ReadableStream({
+					start(ctl) {
+						ctl.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"## Goal"}}]}\n\n'));
+						init.signal.addEventListener("abort", () => ctl.error(init.signal.reason));
+					},
+				});
+				return new Response(body, { status: 200 });
+			}) as unknown as typeof fetch;
+			await fallsBack(/no data from the server for 0\.05 s/, (h, c) => (captureTurn(h, c), { ...c, cwd }), compactEvent(), { impl: stalled, calls: [] });
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 	it("without credentials", () =>
 		fallsBack(/no credentials/, (h, c) => {
 			captureTurn(h, c);
@@ -599,6 +682,19 @@ describe("/hot-compact", () => {
 		assert.equal(existsSync(`${settingsFile()}.lock`), false, "the lock is released");
 		await run("threshold 0.9");
 		assert.equal(JSON.parse(readFileSync(settingsFile(), "utf8")).compaction.modelOverrides["p1/m1"].reserveTokens, 10_000);
+	});
+
+	it("threshold N% keeps the file's mode and does not write through a planted temp file", async () => {
+		writeFileSync(settingsFile(), JSON.stringify({ theme: "system" }));
+		chmodSync(settingsFile(), 0o600);
+		const victim = join(cwd, "victim");
+		writeFileSync(victim, "untouched");
+		symlinkSync(victim, `${settingsFile()}.hot-compact.tmp`); // the old, predictable name
+		await run("threshold 75%");
+		assert.equal(statSync(settingsFile()).mode & 0o777, 0o600);
+		assert.equal(readFileSync(victim, "utf8"), "untouched");
+		assert.equal(JSON.parse(readFileSync(settingsFile(), "utf8")).compaction.modelOverrides["p1/m1"].reserveTokens, 25_000);
+		assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp") && f !== "settings.json.hot-compact.tmp"), [], "no temp file is left");
 	});
 
 	it("threshold N% creates the settings file, and says when a project setting still wins", async () => {

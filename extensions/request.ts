@@ -61,16 +61,47 @@ export interface SummaryOutcome {
 	ms: number;
 }
 
-/** POST the body and read the SSE stream to the end. Throws on HTTP or stream errors. */
+/**
+ * POST the body and read the SSE stream to the end. Throws on HTTP or stream errors, and
+ * when nothing arrives for `idleMs` (0: no limit), as pi's own requests do.
+ */
 export async function streamSummary(
 	url: string,
 	headers: Record<string, string>,
 	body: any,
 	signal?: AbortSignal,
 	fetchImpl: typeof fetch = fetch,
+	idleMs = 0,
 ): Promise<SummaryOutcome> {
 	const started = Date.now();
+	const idle = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const touch = () => {
+		if (idleMs <= 0) return;
+		clearTimeout(timer);
+		timer = setTimeout(() => idle.abort(new Error(`no data from the server for ${idleMs / 1000} s`)), idleMs);
+	};
+	touch();
+	try {
+		return await readSummary(url, headers, body, signal ? AbortSignal.any([signal, idle.signal]) : idle.signal, fetchImpl, touch, started);
+	} catch (error) {
+		throw idle.signal.aborted && !signal?.aborted ? idle.signal.reason : error;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function readSummary(
+	url: string,
+	headers: Record<string, string>,
+	body: any,
+	signal: AbortSignal,
+	fetchImpl: typeof fetch,
+	touch: () => void,
+	started: number,
+): Promise<SummaryOutcome> {
 	const res = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+	touch();
 	if (!res.ok || !res.body) {
 		const text = await res.text().catch(() => "");
 		throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
@@ -102,6 +133,7 @@ export async function streamSummary(
 	while (!done) {
 		const { value, done: eof } = await reader.read();
 		if (eof) break;
+		touch();
 		buffer += decoder.decode(value, { stream: true });
 		let newline: number;
 		while (!done && (newline = buffer.indexOf("\n")) >= 0) {

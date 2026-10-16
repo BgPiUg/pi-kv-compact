@@ -13,7 +13,7 @@
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDir, describeThreshold, FALLBACK_ENTRY, HELP, parseThreshold, SUBCOMMANDS, sessionStats, setThreshold, threshold } from "./commands.ts";
+import { agentDir, describeThreshold, FALLBACK_ENTRY, HELP, parseThreshold, piSetting, SUBCOMMANDS, sessionStats, setThreshold, threshold } from "./commands.ts";
 import { encodeMessages, Unencodable } from "./encode.ts";
 import { globMatch, type ModelSettings, PROFILES } from "./profiles.ts";
 import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary } from "./request.ts";
@@ -208,7 +208,12 @@ function notify(ctx: any, message: string, level: "info" | "warning" | "error" =
 /** Module state: one session per process. Exported for tests. */
 export const state = {
 	payload: undefined as any,
+	/** The provider the payload went to: a model id alone does not say which server. */
+	provider: undefined as string | undefined,
+	/** The headers of the request `payload` was sent with. */
 	headers: {} as Record<string, string | null>,
+	/** The headers of the latest request, until its payload shows whether it was an agent turn. */
+	pendingHeaders: {} as Record<string, string | null>,
 	/** Messages that ended after `payload` was sent: what the hot request must append. */
 	since: [] as any[],
 	checks: { ok: 0, mismatched: 0, unencodable: 0, firstMismatch: undefined as string | undefined },
@@ -217,7 +222,9 @@ export const state = {
 
 export function resetState(): void {
 	state.payload = undefined;
+	state.provider = undefined;
 	state.headers = {};
+	state.pendingHeaders = {};
 	state.since = [];
 	state.checks = { ok: 0, mismatched: 0, unencodable: 0, firstMismatch: undefined };
 	state.last = undefined;
@@ -239,7 +246,7 @@ function isAgentPayload(payload: any): boolean {
 function checkEncoding(ctx: any, previous: any, next: any): void {
 	let encoded: any[];
 	try {
-		encoded = encodeMessages(convertToLlm(state.since));
+		encoded = encodeMessages(convertToLlm(state.since), { images: imagesSent(ctx) });
 	} catch (error) {
 		if (error instanceof Unencodable) {
 			state.checks.unencodable++;
@@ -280,7 +287,7 @@ function fallBack(ctx: any, why: string): undefined {
 	return undefined;
 }
 
-/** Answers of isLlamaCpp, per base URL; only successful lookups are kept. */
+/** Answers of isLlamaCpp, per base URL. A connection error is not kept: it is asked again. */
 const llamaCppByUrl = new Map<string, boolean>();
 
 /**
@@ -297,29 +304,83 @@ export async function isLlamaCpp(
 ): Promise<boolean> {
 	const known = llamaCppByUrl.get(base);
 	if (known !== undefined) return known;
+	const timeout = AbortSignal.timeout(5000);
+	const answer = (value: boolean) => {
+		llamaCppByUrl.set(base, value);
+		return value;
+	};
+	let response: Response;
 	try {
-		const timeout = AbortSignal.timeout(5000);
-		const response = await fetchImpl(`${base}/models`, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-		if (!response.ok) return false;
-		const list = (await response.json())?.data;
-		if (!Array.isArray(list)) return false;
-		const entry = list.find((m: any) => m?.id === modelId);
-		const answer = entry ? entry.owned_by === "llamacpp" : list.length > 0 && list.every((m: any) => m?.owned_by === "llamacpp");
-		llamaCppByUrl.set(base, answer);
-		return answer;
+		response = await fetchImpl(`${base}/models`, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
 	} catch {
-		return false; // unreachable or not JSON: not known to be llama.cpp, asked again next time
+		// A list that takes over 5 s would cost that much on every compaction; a refused
+		// connection is quick, and the server may be back next time.
+		return timeout.aborted && !signal?.aborted ? answer(false) : false;
+	}
+	try {
+		if (!response.ok) return answer(false);
+		const list = (await response.json())?.data;
+		if (!Array.isArray(list)) return answer(false);
+		const entry = list.find((m: any) => m?.id === modelId);
+		return answer(entry ? entry.owned_by === "llamacpp" : list.length > 0 && list.every((m: any) => m?.owned_by === "llamacpp"));
+	} catch {
+		return signal?.aborted ? false : answer(false); // not JSON
 	}
 }
 
+/** Headers that describe one HTTP message, not the request: never replayed. */
+const PER_MESSAGE_HEADERS = new Set(["content-length", "host", "connection", "keep-alive", "transfer-encoding"]);
+
+/**
+ * The summary request's headers: those of the captured request (pi's routing and
+ * attribution headers), then the model's freshly resolved ones, which win, then its key.
+ * Names are lower-cased so a captured `Content-Length` cannot survive as a duplicate.
+ */
+export function summaryHeaders(captured: Record<string, string | null>, auth: any): Record<string, string> {
+	const headers: Record<string, string> = { "content-type": "application/json" };
+	for (const source of [captured, auth.headers ?? {}]) {
+		for (const [k, v] of Object.entries(source)) {
+			const name = k.toLowerCase();
+			if (v === null || v === undefined) delete headers[name];
+			else headers[name] = String(v);
+		}
+	}
+	if (auth.apiKey) headers.authorization = `Bearer ${auth.apiKey}`;
+	for (const name of PER_MESSAGE_HEADERS) delete headers[name];
+	return headers;
+}
+
+/** Whether pi sends images to this model: it takes them and `images.blockImages` is off. */
+function imagesSent(ctx: any): boolean {
+	return Boolean(ctx?.model?.input?.includes?.("image")) && piSetting(ctx?.cwd ?? process.cwd(), ["images", "blockImages"]) !== true;
+}
+
+/** pi's `httpIdleTimeoutMs` (default 300 s; 0 turns it off), for the summary stream too. */
+function idleTimeoutMs(cwd: string): number {
+	const value = piSetting(cwd, ["httpIdleTimeoutMs"]);
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 300_000;
+}
+
+/** The hot path; any error it did not expect falls back to pi's compaction too. */
 export async function hotCompact(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch = fetch): Promise<any> {
+	try {
+		return await hotCompactOrFail(event, ctx, settings, fetchImpl);
+	} catch (error) {
+		if (event?.signal?.aborted) return undefined; // pi reports the abort itself
+		return fallBack(ctx, `unexpected error (${error instanceof Error ? error.message : String(error)})`);
+	}
+}
+
+async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch): Promise<any> {
 	if (!settings.enabled) return undefined;
 	if (event.reason === "overflow") return fallBack(ctx, "context overflow");
 	const payload = state.payload;
 	if (!payload) return fallBack(ctx, "no request captured in this process");
 	const model = ctx.model;
 	if (model?.api !== "openai-completions") return fallBack(ctx, `API ${model?.api} is not openai-completions`);
-	if (payload.model !== model.id) return fallBack(ctx, `model changed (${payload.model} → ${model.id})`);
+	if (payload.model !== model.id || (state.provider && state.provider !== model.provider)) {
+		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
+	}
 	const prep = event.preparation;
 	if (prep.tokensBefore + settings.maxTokens + 1024 > (model.contextWindow ?? Infinity)) {
 		return fallBack(ctx, "no room in the context window for the summary");
@@ -327,7 +388,7 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 
 	let appended: any[];
 	try {
-		appended = encodeMessages(convertToLlm(state.since));
+		appended = encodeMessages(convertToLlm(state.since), { images: imagesSent(ctx) });
 	} catch (error) {
 		if (error instanceof Unencodable) return fallBack(ctx, `cannot encode ${error.message}`);
 		throw error;
@@ -336,15 +397,7 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 	if (!auth?.ok) return fallBack(ctx, "no credentials for the model");
-	const headers: Record<string, string> = { "Content-Type": "application/json" };
-	if (auth.apiKey) headers.Authorization = `Bearer ${auth.apiKey}`;
-	for (const source of [auth.headers ?? {}, state.headers]) {
-		for (const [k, v] of Object.entries(source)) {
-			if (v === null || v === undefined) delete headers[k];
-			else headers[k] = String(v);
-		}
-	}
-	delete headers["content-length"];
+	const headers = summaryHeaders(state.headers, auth);
 	const base = (auth.baseUrl ?? model.baseUrl).replace(/\/+$/, "");
 	const url = `${base}/chat/completions`;
 	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
@@ -353,7 +406,7 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 
 	let outcome;
 	try {
-		outcome = await streamSummary(url, headers, body, event.signal, fetchImpl);
+		outcome = await streamSummary(url, headers, body, event.signal, fetchImpl, idleTimeoutMs(ctx.cwd ?? process.cwd()));
 	} catch (error) {
 		if (event.signal?.aborted) return undefined; // pi reports the abort itself
 		return fallBack(ctx, `summary request failed (${error instanceof Error ? error.message : String(error)})`);
@@ -442,12 +495,16 @@ export default function piHotCompact(pi: any): void {
 	appendEntry = typeof pi.appendEntry === "function" ? (type, data) => pi.appendEntry(type, data) : undefined;
 	pi.on("session_start", () => resetState());
 
+	// pi fires this for every request, its own summaries included, and before the payload
+	// event of the same request; the headers are kept only if the payload is an agent turn's.
 	pi.on("before_provider_headers", (event: any) => {
-		state.headers = { ...(event.headers ?? {}) };
+		state.pendingHeaders = { ...(event.headers ?? {}) };
 	});
 
 	pi.on("before_provider_request", (event: any, ctx: any) => {
 		const payload = event.payload;
+		const headers = state.pendingHeaders;
+		state.pendingHeaders = {};
 		if (!isAgentPayload(payload)) return undefined;
 		if (state.payload) {
 			try {
@@ -457,6 +514,8 @@ export default function piHotCompact(pi: any): void {
 			}
 		}
 		state.payload = payload;
+		state.provider = ctx?.model?.provider;
+		state.headers = headers;
 		state.since = [];
 		return undefined;
 	});

@@ -146,11 +146,14 @@ It returns nothing, and pi compacts as usual, when:
 - no request was captured in this process: a fresh `pi -p` that compacts before its first request.
   Pi also checks after each run, in the same process, so a session normally compacts at the end
   of the run that crossed the trigger, while the cache is warm;
-- the model changed since the captured request, or its API is not `openai-completions`;
+- the model or its provider changed since the captured request, or its API is not `openai-completions`;
 - the context plus `max_tokens` does not fit the window;
 - a message since the captured request cannot be encoded (an image in a tool result, structured
-  reasoning details);
-- the summary request fails, calls a tool, hits `max_tokens` or comes back empty.
+  reasoning details, a user image pi would not send because the model takes no images or
+  `images.blockImages` is on);
+- the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 turns
+  it off), calls a tool, hits `max_tokens` or comes back empty;
+- anything else goes wrong (an unexpected error).
 
 Each fallback says why, in the UI or on stderr in `pi -p`.
 
@@ -162,17 +165,21 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
   way pi-ai's openai-completions provider encodes them (`extensions/encode.ts`, default compat). The
   tests compare that encoding with pi-ai's `convertMessages`, and at run time each encoding is
   compared with what pi actually sends next; a difference is counted and reported once (it costs
-  cache reuse, not correctness).
+  cache reuse, not correctness). As pi-ai does, failed and aborted turns are left out and a tool
+  call that got no result is answered with `No result provided`, since servers reject the request
+  otherwise.
 - `tool_choice` is removed: on Halogen `"none"` drops the tools from the rendered prompt.
-- Headers pi sent (`before_provider_headers`) are reused, so routing headers such as session
-  affinity send the summary to the same server slot. With several llama.cpp slots and no affinity,
-  the request can land on a slot without the cache.
+- The headers pi sent with the captured request (`before_provider_headers`) are reused, so routing
+  headers such as session affinity send the summary to the same server slot. Headers of other
+  requests (pi's own summaries, another extension's) are not, and the model's credentials are
+  resolved afresh and win over captured ones. With several llama.cpp slots and no affinity, the
+  request can land on a slot without the cache.
 - Pi carries file lists over only from its own summaries, so the extension merges the previous
   compaction's `readFiles`/`modifiedFiles` itself and appends them as pi does.
 
 ## Development
 
 ```sh
-npm install --ignore-scripts   # pi 1.2.0 as a dev dependency, for convertToLlm and the reference encoder
+npm install --ignore-scripts   # pi 1.3.0 as a dev dependency, for convertToLlm and the reference encoder
 npm test                       # node --test, Node 24 (TypeScript type stripping)
 ```

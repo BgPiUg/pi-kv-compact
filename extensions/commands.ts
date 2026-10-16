@@ -4,7 +4,8 @@
  * and statistics read back from the session's compaction entries.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -42,6 +43,16 @@ function tryReadJson(path: string): any {
 	} catch {
 		return {};
 	}
+}
+
+/** A pi setting at `path`, project settings over global ones, as pi merges them; undefined if unset. */
+export function piSetting(cwd: string, path: string[]): unknown {
+	for (const file of [join(cwd, ".pi", "settings.json"), join(agentDir(), "settings.json")]) {
+		let value: any = tryReadJson(file);
+		for (const key of path) value = value && typeof value === "object" ? value[key] : undefined;
+		if (value !== undefined) return value;
+	}
+	return undefined;
 }
 
 const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
@@ -151,9 +162,18 @@ export function setThreshold(model: any, fraction: number, cwd: string): { reser
 		settings.compaction ??= {};
 		settings.compaction.modelOverrides ??= {};
 		settings.compaction.modelOverrides[key] = { ...settings.compaction.modelOverrides[key], reserveTokens: reserve };
-		const tmp = `${file}.hot-compact.tmp`;
-		writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`);
-		renameSync(tmp, file);
+		// A fresh name, created exclusively (an existing file or symlink there fails), with
+		// the settings file's own mode, so the rename neither follows a link nor widens it.
+		const tmp = `${file}.hot-compact.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+		const mode = existsSync(file) ? statSync(file).mode & 0o777 : 0o644;
+		try {
+			writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`, { flag: "wx", mode });
+			chmodSync(tmp, mode);
+			renameSync(tmp, file);
+		} catch (error) {
+			rmSync(tmp, { force: true });
+			throw error;
+		}
 	});
 	const now = threshold(model, cwd);
 	return { reserve, file, shadowed: now.reserve !== reserve ? now.source : undefined };
