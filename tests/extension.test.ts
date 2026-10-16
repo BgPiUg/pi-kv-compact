@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
 import { FALLBACK_ENTRY, parseThreshold, sessionStats } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
+import { streamSummary } from "../extensions/request.ts";
 import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, dropRetriedFailures: true };
@@ -369,6 +370,27 @@ describe("hot compaction", () => {
 		const { impl, calls } = goodStream();
 		await hotCompact(compactEvent(), c, SETTINGS, impl);
 		assert.equal(calls[0].init.headers.authorization, "Bearer oauth");
+	});
+
+	it("keeps waiting while the server sends keep-alive comments, as llama.cpp does every 30 s while it processes the prompt", async () => {
+		const pinging = (async (_u: string, init: any) => {
+			const enc = new TextEncoder();
+			const body = new ReadableStream({
+				async start(ctl) {
+					for (let i = 0; i < 6; i++) {
+						await new Promise((r) => setTimeout(r, 20));
+						if (init.signal.aborted) return ctl.error(init.signal.reason);
+						ctl.enqueue(enc.encode(":\n\n"));
+					}
+					ctl.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"## Goal"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+					ctl.close();
+				},
+			});
+			return new Response(body, { status: 200 });
+		}) as unknown as typeof fetch;
+		const outcome = await streamSummary("http://s/v1/chat/completions", {}, {}, undefined, pinging, 50);
+		assert.equal(outcome.text, "## Goal");
+		assert.ok(outcome.ms >= 100, "longer than the idle limit in total");
 	});
 
 	it("reads httpIdleTimeoutMs as pi does, string forms included", () => {

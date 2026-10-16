@@ -174,7 +174,8 @@ It returns nothing, and pi compacts as usual, when:
   reasoning details, a user image pi would not send because the model takes no images or
   `images.blockImages` is on);
 - the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 or
-  `"disabled"` turns it off), calls a tool, hits `max_tokens`, ends without `finish_reason: "stop"`
+  `"disabled"` turns it off; llama.cpp's keep-alive comments, every 30 s while it processes the
+  prompt, count as data), calls a tool, hits `max_tokens`, ends without `finish_reason: "stop"`
   (cut off, or stopped by a content filter) or comes back empty;
 - anything else goes wrong (an unexpected error).
 
