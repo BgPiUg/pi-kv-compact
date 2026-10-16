@@ -160,16 +160,22 @@ compaction runs instead.
 It returns nothing, and pi compacts as usual, when:
 
 - the compaction is overflow recovery (the context no longer fits, so neither would the replay);
-- no request was captured in this process: a fresh `pi -p` that compacts before its first request.
-  Pi also checks after each run, in the same process, so a session normally compacts at the end
+- no request was captured in this process since the session started, last compacted or moved in
+  the session tree (`/tree`): a fresh `pi -p` that compacts before its first request, or a second
+  compaction with no request in between. Pi also checks after each run, in the same process, so a session normally compacts at the end
   of the run that crossed the trigger, while the cache is warm;
+- the captured request belongs to another session in this process (a subagent's);
 - the model or its provider changed since the captured request, or its API is not `openai-completions`;
+- the model's `compat` sets a flag that changes the encoding (`requiresThinkingAsText`,
+  `requiresAssistantAfterToolResult`, `requiresToolResultName`,
+  `requiresReasoningContentOnAssistantMessages`);
 - the context plus `max_tokens` does not fit the window;
 - a message since the captured request cannot be encoded (an image in a tool result, structured
   reasoning details, a user image pi would not send because the model takes no images or
   `images.blockImages` is on);
 - the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 or
-  `"disabled"` turns it off), calls a tool, hits `max_tokens` or comes back empty;
+  `"disabled"` turns it off), calls a tool, hits `max_tokens`, ends without `finish_reason: "stop"`
+  (cut off, or stopped by a content filter) or comes back empty;
 - anything else goes wrong (an unexpected error).
 
 Each fallback says why, in the UI or on stderr in `pi -p`.
@@ -177,7 +183,8 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ## How it stays exact
 
 - `before_provider_request` gives the exact JSON body of each agent request; the last one is kept.
-  Pi's own summarization requests are ignored.
+  Pi's own summarization requests are ignored. If another extension later in the chain replaces
+  the body, the extension keeps the body as it was when its own handler ran.
 - Messages that end after it (`message_end`) are converted with pi's `convertToLlm` and encoded the
   way pi-ai's openai-completions provider encodes them (`extensions/encode.ts`, default compat). The
   tests compare that encoding with pi-ai's `convertMessages`, and at run time each encoding is

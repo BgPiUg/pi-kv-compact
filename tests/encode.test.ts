@@ -100,6 +100,10 @@ describe("encodeMessages refuses what it does not reproduce", () => {
 		assert.throws(() => encodeMessages([image], { images: false }), Unencodable);
 		assert.equal(encodeMessages([image])[0].content[1].type, "image_url");
 	});
+	it("structured reasoning details on a thinking block with no text", () => {
+		const signed = { type: "thinking", thinking: "", thinkingSignature: JSON.stringify([{ type: "reasoning.encrypted", data: "x" }]) };
+		assert.throws(() => encodeMessages([assistant([signed, { type: "text", text: "ok" }])]), Unencodable);
+	});
 	it("an unknown role", () => {
 		assert.throws(() => encodeMessages([{ role: "bashExecution", command: "ls" }]), Unencodable);
 	});

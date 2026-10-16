@@ -47,16 +47,17 @@ function encodeAssistant(msg: any): any | undefined {
 		.filter((b: any) => b.type === "text" && b.text.trim().length > 0)
 		.map((b: any) => sanitize(b.text))
 		.join("");
-	const thinking = msg.content.filter((b: any) => b.type === "thinking" && b.thinking.trim().length > 0);
+	const allThinking = msg.content.filter((b: any) => b.type === "thinking");
+	const thinking = allThinking.filter((b: any) => b.thinking.trim().length > 0);
 	const calls = msg.content.filter((b: any) => b.type === "toolCall");
 	if (calls.some((c: any) => c.thoughtSignature)) throw new Unencodable("tool call with thoughtSignature");
+	// pi-ai sends a structured signature as reasoning_details even when its thinking text is empty.
+	if (allThinking.some((b: any) => b.thinkingSignature && !REASONING_FIELDS.includes(b.thinkingSignature))) {
+		throw new Unencodable("structured reasoning signature");
+	}
 	if (text.length > 0) out.content = text;
 	if (thinking.length > 0) {
 		const signature = thinking[0].thinkingSignature;
-		if (signature && !REASONING_FIELDS.includes(signature)) {
-			// A JSON signature means structured reasoning_details, which this encoder skips.
-			throw new Unencodable("structured reasoning signature");
-		}
 		if (signature) out[signature] = thinking.map((b: any) => b.thinking).join("\n");
 	}
 	if (calls.length > 0) {

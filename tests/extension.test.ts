@@ -294,6 +294,14 @@ describe("hot compaction", () => {
 		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, failing), false);
 	});
 
+	it("remembers the answer per model, as the model's own entry decides it", async () => {
+		const { impl, calls } = sse([], 200, [{ id: "m1", owned_by: "llamacpp" }, { id: "m2", owned_by: "vllm" }]);
+		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, impl), true);
+		assert.equal(await isLlamaCpp("http://s/v1", "m2", {}, impl), false);
+		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, impl), true);
+		assert.equal(calls.length, 2);
+	});
+
 	it("remembers a definite answer, not a refused connection", async () => {
 		const { impl, calls } = sse([], 200);
 		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, impl), false); // 404
@@ -367,7 +375,7 @@ describe("hot compaction", () => {
 		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-idle-"));
 		try {
 			mkdirSync(join(cwd, ".pi"));
-			const cases: [any, number][] = [[600000, 600000], [0, 0], ["disabled", 0], [" Disabled ", 0], ["600000", 600000], ["0", 0], [1500.7, 1500], ["", 300000], ["soon", 300000], [-1, 300000]];
+			const cases: [any, number][] = [[600000, 600000], [0, 0], ["disabled", 0], [" Disabled ", 0], ["600000", 600000], ["0", 0], [1500.7, 1500], [3_000_000_000, 0], ["", 300000], ["soon", 300000], [-1, 300000]];
 			for (const [value, expected] of cases) {
 				writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ httpIdleTimeoutMs: value }));
 				assert.equal(idleTimeoutMs(cwd), expected, JSON.stringify(value));
@@ -451,6 +459,38 @@ describe("falls back to pi's compaction", () => {
 		fallsBack(/called a tool/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { tool_calls: [{ index: 0, id: "t" }] }, finish_reason: "tool_calls" }] }, "[DONE]"])));
 	it("when the summary hits max_tokens", () =>
 		fallsBack(/hit max_tokens/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { content: "## Goal" }, finish_reason: "length" }] }, "[DONE]"])));
+	it("when the summary stream ends without a finish reason", () =>
+		fallsBack(/without a finish_reason/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { content: "## Goal\nHalf" } }] }])));
+	it("when the summary stops for another reason", () =>
+		fallsBack(/finish_reason content_filter/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { content: "## Goal" }, finish_reason: "content_filter" }] }, "[DONE]"])));
+	it("after a compaction or a move in the session tree, until the next request", async () => {
+		for (const event of ["session_compact", "session_tree"]) {
+			resetState();
+			await fallsBack(/no request captured/, (h, c) => {
+				captureTurn(h, c);
+				h.get(event)!({}, c);
+				return c;
+			});
+		}
+	});
+	it("for a request captured in another session of this process (a subagent's)", async () => {
+		const session = (id: string) => ({ sessionManager: { getSessionId: () => id } });
+		await fallsBack(/another session's/, (h, c) => {
+			captureTurn(h, { ...c, ...session("sub") });
+			return { ...c, ...session("main") };
+		});
+		resetState();
+		const { handlers } = wire();
+		const main = ctx(session("main"));
+		captureTurn(handlers, main);
+		handlers.get("message_end")!({ message: finalReply }, ctx(session("sub")));
+		assert.equal(state.since.length, 1, "another session's messages are not appended");
+	});
+	it("for a model whose compat changes the encoding", () =>
+		fallsBack(/compat requiresThinkingAsText is not reproduced/, (h, c) => {
+			captureTurn(h, c);
+			return { ...c, model: { ...c.model, compat: { requiresThinkingAsText: true } } };
+		}));
 	it("when the summary is empty", () =>
 		fallsBack(/came back empty/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { reasoning_content: "hmm" }, finish_reason: "stop" }] }, "[DONE]"])));
 	it("on an error it did not expect", () =>

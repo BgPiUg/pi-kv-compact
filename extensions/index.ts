@@ -210,6 +210,8 @@ export const state = {
 	payload: undefined as any,
 	/** The provider the payload went to: a model id alone does not say which server. */
 	provider: undefined as string | undefined,
+	/** The session the payload belongs to; another session in this process (a subagent) is not ours. */
+	sessionId: undefined as string | undefined,
 	/** The headers of the request `payload` was sent with. */
 	headers: {} as Record<string, string | null>,
 	/** The headers of the latest request, until its payload shows whether it was an agent turn. */
@@ -220,12 +222,18 @@ export const state = {
 	last: undefined as string | undefined,
 };
 
-export function resetState(): void {
+/** Drop the captured request: it no longer describes the context pi will compact. */
+function forgetRequest(): void {
 	state.payload = undefined;
 	state.provider = undefined;
+	state.sessionId = undefined;
 	state.headers = {};
 	state.pendingHeaders = {};
 	state.since = [];
+}
+
+export function resetState(): void {
+	forgetRequest();
 	state.checks = { ok: 0, mismatched: 0, unencodable: 0, firstMismatch: undefined };
 	state.last = undefined;
 	llamaCppByUrl.clear();
@@ -287,7 +295,7 @@ function fallBack(ctx: any, why: string): undefined {
 	return undefined;
 }
 
-/** Answers of isLlamaCpp, per base URL. A connection error is not kept: it is asked again. */
+/** Answers of isLlamaCpp, per base URL and model. A connection error is not kept: it is asked again. */
 const llamaCppByUrl = new Map<string, boolean>();
 
 /**
@@ -302,11 +310,12 @@ export async function isLlamaCpp(
 	fetchImpl: typeof fetch,
 	signal?: AbortSignal,
 ): Promise<boolean> {
-	const known = llamaCppByUrl.get(base);
+	const key = `${base} ${modelId}`;
+	const known = llamaCppByUrl.get(key);
 	if (known !== undefined) return known;
 	const timeout = AbortSignal.timeout(5000);
 	const answer = (value: boolean) => {
-		llamaCppByUrl.set(base, value);
+		llamaCppByUrl.set(key, value);
 		return value;
 	};
 	let response: Response;
@@ -353,6 +362,14 @@ export function summaryHeaders(captured: Record<string, string | null>, auth: an
 	return headers;
 }
 
+/** pi-ai compat flags that change the encoding; encode.ts reproduces the defaults only. */
+const UNSUPPORTED_COMPAT = [
+	"requiresThinkingAsText",
+	"requiresAssistantAfterToolResult",
+	"requiresToolResultName",
+	"requiresReasoningContentOnAssistantMessages",
+];
+
 /** Whether pi sends images to this model: it takes them and `images.blockImages` is off. */
 function imagesSent(ctx: any): boolean {
 	return Boolean(ctx?.model?.input?.includes?.("image")) && piSetting(ctx?.cwd ?? process.cwd(), ["images", "blockImages"]) !== true;
@@ -368,7 +385,9 @@ export function idleTimeoutMs(cwd: string): number {
 		const text = value.trim();
 		value = text.toLowerCase() === "disabled" ? 0 : text.length > 0 ? Number(text) : undefined;
 	}
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 300_000;
+	if (!(typeof value === "number" && Number.isFinite(value) && value >= 0)) return 300_000;
+	// Longer than a timer can wait (2^31 - 1 ms, about 24.8 days): no limit, as pi treats it.
+	return value > 2_147_483_647 ? 0 : Math.floor(value);
 }
 
 /** The hot path; any error it did not expect falls back to pi's compaction too. */
@@ -388,6 +407,10 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	if (!payload) return fallBack(ctx, "no request captured in this process");
 	const model = ctx.model;
 	if (model?.api !== "openai-completions") return fallBack(ctx, `API ${model?.api} is not openai-completions`);
+	const sessionId = sessionOf(ctx);
+	if (state.sessionId && sessionId && state.sessionId !== sessionId) return fallBack(ctx, "the captured request is another session's");
+	const compat = UNSUPPORTED_COMPAT.filter((flag) => model.compat?.[flag]);
+	if (compat.length > 0) return fallBack(ctx, `compat ${compat.join(", ")} is not reproduced`);
 	if (payload.model !== model.id || (state.provider && state.provider !== model.provider)) {
 		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
 	}
@@ -423,6 +446,9 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	}
 	if (outcome.toolCalls) return fallBack(ctx, "the summary called a tool");
 	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit max_tokens (${settings.maxTokens})`);
+	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
+	if (!outcome.finishReason) return fallBack(ctx, "the summary stream ended without a finish_reason");
+	if (outcome.finishReason !== "stop") return fallBack(ctx, `the summary stopped with finish_reason ${outcome.finishReason}`);
 	const text = outcome.text.trim();
 	if (text.length === 0) return fallBack(ctx, "the summary came back empty");
 
@@ -501,9 +527,20 @@ function thresholdCommand(arg: string, ctx: any): string {
 	return lines.join("\n");
 }
 
+function sessionOf(ctx: any): string | undefined {
+	try {
+		return ctx?.sessionManager?.getSessionId?.();
+	} catch {
+		return undefined;
+	}
+}
+
 export default function piHotCompact(pi: any): void {
 	appendEntry = typeof pi.appendEntry === "function" ? (type, data) => pi.appendEntry(type, data) : undefined;
 	pi.on("session_start", () => resetState());
+	// After a compaction or a move in the session tree the captured request is another context.
+	pi.on("session_compact", () => forgetRequest());
+	pi.on("session_tree", () => forgetRequest());
 
 	// pi fires this for every request, its own summaries included, and before the payload
 	// event of the same request; the headers are kept only if the payload is an agent turn's.
@@ -525,13 +562,17 @@ export default function piHotCompact(pi: any): void {
 		}
 		state.payload = payload;
 		state.provider = ctx?.model?.provider;
+		state.sessionId = sessionOf(ctx);
 		state.headers = headers;
 		state.since = [];
 		return undefined;
 	});
 
-	pi.on("message_end", (event: any) => {
-		if (event?.message) state.since.push(event.message);
+	pi.on("message_end", (event: any, ctx: any) => {
+		if (!event?.message) return;
+		const id = sessionOf(ctx);
+		if (state.sessionId && id && id !== state.sessionId) return; // another session's turn
+		state.since.push(event.message);
 	});
 
 	pi.on("session_before_compact", (event: any, ctx: any) => hotCompact(event, ctx, readSettings(ctx.model)));
