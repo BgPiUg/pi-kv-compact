@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
 import { FALLBACK_ENTRY, parseThreshold, sessionStats } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
-import piHotCompact, { hotCompact, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
+import piHotCompact, { hotCompact, isLlamaCpp, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, dropRetriedFailures: true };
 const ts = 1_792_000_000_000;
@@ -81,25 +81,36 @@ const compactEvent = (over: any = {}) => ({
 	...(over.reason ? { reason: over.reason } : {}),
 });
 
-/** A fetch that answers with the given SSE chunks and records the request. */
-function sse(chunks: any[], status = 200) {
+/**
+ * A fetch that answers with the given SSE chunks and records the request. `GET …/models`
+ * answers with `models` as the OpenAI model list, or 404 without it.
+ */
+function sse(chunks: any[], status = 200, models?: any[]) {
 	const calls: { url: string; init: any }[] = [];
 	const impl = (async (url: string, init: any) => {
 		calls.push({ url, init });
+		if (url.endsWith("/models")) return models ? Response.json({ object: "list", data: models }) : new Response("no", { status: 404 });
 		if (status !== 200) return new Response("boom", { status });
 		const text = chunks.map((c) => `data: ${typeof c === "string" ? c : JSON.stringify(c)}\n\n`).join("");
 		return new Response(text, { status: 200, headers: { "Content-Type": "text/event-stream" } });
 	}) as unknown as typeof fetch;
 	return { impl, calls };
 }
-const goodStream = () =>
-	sse([
-		{ choices: [{ delta: { content: "## Goal\nCount lines.\n" } }] },
-		{ choices: [{ delta: { content: "## Next Steps\n1. Done." } }] },
-		{ choices: [{ delta: {}, finish_reason: "stop" }] },
-		{ choices: [], usage: { prompt_tokens: 1200, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 1150 } } },
-		"[DONE]",
-	]);
+const goodStream = (models?: any[]) =>
+	sse(
+		[
+			{ choices: [{ delta: { content: "## Goal\nCount lines.\n" } }] },
+			{ choices: [{ delta: { content: "## Next Steps\n1. Done." } }] },
+			{ choices: [{ delta: {}, finish_reason: "stop" }] },
+			{ choices: [], usage: { prompt_tokens: 1200, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 1150 } } },
+			"[DONE]",
+		],
+		200,
+		models,
+	);
+
+/** The body of the (last) summary request among the recorded calls. */
+const summaryBody = (calls: { url: string; init: any }[]) => JSON.parse(calls.filter((c) => c.url.endsWith("/chat/completions")).at(-1)!.init.body);
 
 /** Capture a request and its reply, as a run would. */
 function captureTurn(handlers: Map<string, Function>, c: any, p: any = payload()) {
@@ -195,7 +206,7 @@ describe("hot compaction", () => {
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
 		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
-		const body = JSON.parse(calls[0].init.body);
+		const body = summaryBody(calls);
 		assert.deepEqual(body.thinking, { type: "disabled" });
 		assert.equal(body.reasoning_effort, "none");
 	});
@@ -210,10 +221,77 @@ describe("hot compaction", () => {
 		captureTurn(handlers, c, p);
 		const { impl, calls } = goodStream();
 		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
-		const body = JSON.parse(calls[0].init.body);
+		const body = summaryBody(calls);
 		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false, preserve_thinking: true });
 		assert.equal("thinking" in body || "reasoning_effort" in body, false, "no dialect pi did not use");
 		assert.deepEqual(kwargs, { enable_thinking: true, preserve_thinking: true, reasoning_effort: "medium" }, "the captured payload is not mutated");
+	});
+
+	it("turns reasoning off on llama.cpp with enable_thinking false, which reasoning_effort none does not do there", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		const p = captureTurn(handlers, c);
+		const before = JSON.stringify(p);
+		const { impl, calls } = goodStream([{ id: "m0", owned_by: "llamacpp" }, { id: "m1", owned_by: "llamacpp" }]);
+		const result = await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		assert.deepEqual(
+			calls.map((x) => x.url),
+			["http://server/v1/models", "http://server/v1/chat/completions"],
+		);
+		assert.equal(calls[0].init.headers.Authorization, "Bearer k", "the model list is asked with the model's credentials");
+		const body = summaryBody(calls);
+		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+		assert.equal(body.reasoning_effort, "none");
+		assert.equal(result.compaction.details.hotCompact.llamaCpp, true);
+		assert.equal(JSON.stringify(p), before, "the captured payload is not mutated");
+
+		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		assert.equal(calls.filter((x) => x.url.endsWith("/models")).length, 1, "the answer is remembered per base URL");
+	});
+
+	it("adds no chat_template_kwargs for other servers, and asks only when reasoning is off", async () => {
+		for (const models of [[{ id: "m1", owned_by: "halogen" }], undefined]) {
+			resetState();
+			const { handlers } = wire();
+			const c = ctx();
+			captureTurn(handlers, c);
+			const { impl, calls } = goodStream(models);
+			const result = await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+			const body = summaryBody(calls);
+			assert.equal("chat_template_kwargs" in body, false, JSON.stringify(models));
+			assert.equal(body.reasoning_effort, "none");
+			assert.equal(result.compaction.details.hotCompact.llamaCpp, false);
+		}
+		resetState();
+		const { handlers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const { impl, calls } = goodStream([{ id: "m1", owned_by: "llamacpp" }]);
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.deepEqual(
+			calls.map((x) => x.url),
+			["http://server/v1/chat/completions"],
+		);
+		assert.equal("chat_template_kwargs" in summaryBody(calls), false);
+		assert.equal("llamaCpp" in result.compaction.details.hotCompact, false);
+	});
+
+	it("recognizes llama.cpp by the model's entry, else by every entry", async () => {
+		const ask = async (models: any[] | undefined, status = 200) => {
+			resetState();
+			return isLlamaCpp("http://s/v1", "m1", {}, sse([], status, models).impl);
+		};
+		assert.equal(await ask([{ id: "m1", owned_by: "llamacpp" }, { id: "x", owned_by: "other" }]), true);
+		assert.equal(await ask([{ id: "m1", owned_by: "vllm" }, { id: "x", owned_by: "llamacpp" }]), false);
+		assert.equal(await ask([{ id: "alias", owned_by: "llamacpp" }]), true, "a single llama-server whose alias differs from pi's id");
+		assert.equal(await ask([{ id: "a", owned_by: "llamacpp" }, { id: "b", owned_by: "proxy" }]), false);
+		assert.equal(await ask([]), false);
+		assert.equal(await ask(undefined), false, "404");
+		const failing = (async () => {
+			throw new Error("ECONNREFUSED");
+		}) as unknown as typeof fetch;
+		resetState();
+		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, failing), false);
 	});
 
 	it("asks to leave out retried call mistakes but keep real failures, unless turned off", async () => {
@@ -420,7 +498,7 @@ describe("settings", () => {
 		} finally {
 			globalThis.fetch = original;
 		}
-		const body = JSON.parse(calls[0].init.body);
+		const body = summaryBody(calls);
 		assert.equal(body.max_completion_tokens, 777);
 		assert.equal(body.reasoning_effort, "none");
 	});

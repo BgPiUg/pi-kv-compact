@@ -69,7 +69,7 @@ Under `"pi-hot-compact"` in `settings.json`:
 | Setting | Default | |
 |---|---|---|
 | `enabled` | `true` | `false` leaves every compaction to pi |
-| `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp with Spark it changed only the generation prefix (all reused) |
+| `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp it changes only the generation prefix (all reused). See below for how it is switched off |
 | `max_tokens` | `16384` | Cap for reasoning plus summary. A summary that hits it is discarded and pi's compaction runs |
 | `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
 | `models` | | Per-model values of the settings above, keyed by `<provider>/<model id>` or a glob on it (`*`, `?`, case-insensitive) |
@@ -99,6 +99,14 @@ Built-in profiles, from measurements:
 |---|---|---|---|
 | `*qwen3.8-flash-next*` | `inherit` | 16384 | Halogen 0.18.3 re-renders the prompt for any change to `thinking` or `reasoning_effort` (also from `medium` to `low` or `high`), and nothing is reused. Summaries of 236K–293K-token sessions took 2.0K–2.8K tokens |
 | `*Spark_X2.5_4B*` | `off` | 8192 | llama.cpp keeps the whole cache with reasoning off: a 235K-token session took a 2.3K-token summary in 5 min. With reasoning on (`medium`) one of four summaries ran past 16,384 tokens; the others took 2.8K–5.5K tokens and 6–12 min |
+
+`"off"` switches reasoning off in the dialect pi used for the request (`thinking`,
+`reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning`). On llama.cpp it also
+sets `chat_template_kwargs.enable_thinking: false`, whatever pi sent: llama.cpp hands
+`reasoning_effort` to the chat template, and only some templates honor `"none"` (Spark X2.5 does;
+Ornith 1.5 still reasoned, about half as much). The server is recognized by its model list
+(`GET <baseUrl>/models` says `owned_by: "llamacpp"`), asked once per base URL; other servers do
+not get the field, since a strict one may reject it.
 
 `reasoning` has no levels: changing only the effort costs the cache on Halogen just as `off`
 does, and buys nothing over `off` where the cache survives.

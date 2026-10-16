@@ -221,6 +221,7 @@ export function resetState(): void {
 	state.since = [];
 	state.checks = { ok: 0, mismatched: 0, unencodable: 0, firstMismatch: undefined };
 	state.last = undefined;
+	llamaCppByUrl.clear();
 }
 
 function isAgentPayload(payload: any): boolean {
@@ -279,6 +280,38 @@ function fallBack(ctx: any, why: string): undefined {
 	return undefined;
 }
 
+/** Answers of isLlamaCpp, per base URL; only successful lookups are kept. */
+const llamaCppByUrl = new Map<string, boolean>();
+
+/**
+ * Whether the server at `base` is llama.cpp: its OpenAI model list says `owned_by: "llamacpp"`
+ * (a single llama-server and the router both do; Halogen says "halogen"). The model's own
+ * entry decides; without one, every entry must be llama.cpp's.
+ */
+export async function isLlamaCpp(
+	base: string,
+	modelId: string,
+	headers: Record<string, string>,
+	fetchImpl: typeof fetch,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const known = llamaCppByUrl.get(base);
+	if (known !== undefined) return known;
+	try {
+		const timeout = AbortSignal.timeout(5000);
+		const response = await fetchImpl(`${base}/models`, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+		if (!response.ok) return false;
+		const list = (await response.json())?.data;
+		if (!Array.isArray(list)) return false;
+		const entry = list.find((m: any) => m?.id === modelId);
+		const answer = entry ? entry.owned_by === "llamacpp" : list.length > 0 && list.every((m: any) => m?.owned_by === "llamacpp");
+		llamaCppByUrl.set(base, answer);
+		return answer;
+	} catch {
+		return false; // unreachable or not JSON: not known to be llama.cpp, asked again next time
+	}
+}
+
 export async function hotCompact(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch = fetch): Promise<any> {
 	if (!settings.enabled) return undefined;
 	if (event.reason === "overflow") return fallBack(ctx, "context overflow");
@@ -300,7 +333,6 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 		throw error;
 	}
 	const instruction = summaryInstruction(Boolean(prep.previousSummary), event.customInstructions, settings.dropRetriedFailures);
-	const body = buildSummaryBody(payload, appended, instruction, settings);
 
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 	if (!auth?.ok) return fallBack(ctx, "no credentials for the model");
@@ -313,7 +345,11 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 		}
 	}
 	delete headers["content-length"];
-	const url = `${(auth.baseUrl ?? model.baseUrl).replace(/\/+$/, "")}/chat/completions`;
+	const base = (auth.baseUrl ?? model.baseUrl).replace(/\/+$/, "");
+	const url = `${base}/chat/completions`;
+	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
+	const llamaCpp = settings.reasoning === "off" && (await isLlamaCpp(base, model.id, headers, fetchImpl, event.signal));
+	const body = buildSummaryBody(payload, appended, instruction, { ...settings, llamaCpp });
 
 	let outcome;
 	try {
@@ -350,6 +386,7 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 					completionTokens: outcome.usage?.completion_tokens,
 					ms: outcome.ms,
 					reasoning: settings.reasoning,
+					...(settings.reasoning === "off" ? { llamaCpp } : {}),
 					dropRetriedFailures: settings.dropRetriedFailures,
 					encoderChecks: { ...state.checks },
 				},

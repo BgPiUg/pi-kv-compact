@@ -16,7 +16,7 @@ export function buildSummaryBody(
 	payload: any,
 	appended: any[],
 	instruction: string,
-	opts: { maxTokens: number; reasoning: ReasoningMode },
+	opts: { maxTokens: number; reasoning: ReasoningMode; llamaCpp?: boolean },
 ): any {
 	const body: any = { ...payload };
 	body.messages = [...payload.messages, ...appended, { role: "user", content: instruction }];
@@ -25,7 +25,7 @@ export function buildSummaryBody(
 	delete body.tool_choice;
 	const capKeys = ["max_completion_tokens", "max_tokens"].filter((k) => k in body);
 	for (const k of capKeys.length > 0 ? capKeys : ["max_completion_tokens"]) body[k] = opts.maxTokens;
-	if (opts.reasoning === "off") reasoningOff(body);
+	if (opts.reasoning === "off") reasoningOff(body, opts.llamaCpp ?? false);
 	return body;
 }
 
@@ -35,14 +35,17 @@ export function buildSummaryBody(
  * generation prefix changed (the whole prompt was reused); on Halogen 0.18.3 either
  * knob changes the prompt from token 32 on, so nothing is reused. Hence opt-in.
  */
-function reasoningOff(body: any): void {
+function reasoningOff(body: any, llamaCpp: boolean): void {
 	if ("reasoning_effort" in body) body.reasoning_effort = "none";
 	if (body.thinking && typeof body.thinking === "object") body.thinking = { type: "disabled" };
 	if ("enable_thinking" in body) body.enable_thinking = false;
-	if (body.chat_template_kwargs && "enable_thinking" in body.chat_template_kwargs) {
-		// As pi sends thinking "off" for chat-template models: enable_thinking false, and the
-		// effort omitted (the Qwen 3.8 thinking-level overrides mark it omitWhenOff).
-		const { reasoning_effort: _effort, ...kwargs } = body.chat_template_kwargs;
+	// As pi sends thinking "off" for chat-template models: enable_thinking false, and the
+	// effort omitted (the Qwen 3.8 thinking-level overrides mark it omitWhenOff). llama.cpp
+	// gets this whatever pi sent: it does not switch thinking off for reasoning_effort "none"
+	// (Ornith 1.5 still reasoned, about half as much). Other servers only get it when pi
+	// sent it, since a stricter server may reject a field it does not know.
+	if (llamaCpp || (body.chat_template_kwargs && "enable_thinking" in body.chat_template_kwargs)) {
+		const { reasoning_effort: _effort, ...kwargs } = body.chat_template_kwargs ?? {};
 		body.chat_template_kwargs = { ...kwargs, enable_thinking: false };
 	}
 	if (body.reasoning && typeof body.reasoning === "object") body.reasoning = { ...body.reasoning, effort: "none" };
