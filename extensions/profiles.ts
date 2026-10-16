@@ -32,9 +32,9 @@ export const PROFILES: Profile[] = [
 		reasoning: "off",
 		max_tokens: 8192,
 		note:
-			"llama.cpp on n5-pro (2026-10-16): reasoning off keeps the whole cache; with reasoning on " +
-			"(medium) one of three summaries of a 235K-token session ran past 16,384 tokens, the others " +
-			"took 2.8K and 3.8K.",
+			"llama.cpp on n5-pro (2026-10-16), a 235K-token session: reasoning off kept the whole cache " +
+			"and wrote a 2.3K-token summary in 5 min; with reasoning on (medium) one of four summaries ran " +
+			"past 16,384 tokens and the others took 2.8K–5.5K tokens and 6–12 min.",
 	},
 ];
 

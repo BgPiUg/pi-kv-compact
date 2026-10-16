@@ -389,7 +389,7 @@ describe("settings", () => {
 		assert.deepEqual(values(s), { enabled: true, reasoning: "off", maxTokens: 8192, dropRetriedFailures: true });
 		assert.equal(s.sources.reasoning, "profile *Spark_X2.5_4B*");
 		assert.equal(s.sources.dropRetriedFailures, "default");
-		assert.match(s.profile!.note, /reasoning off keeps the whole cache/);
+		assert.match(s.profile!.note, /reasoning off kept the whole cache/);
 		assert.equal(readSettings(halogen).reasoning, "inherit", "Halogen loses its cache with reasoning off");
 		assert.equal(readSettings({ provider: "other", id: "HALOGEN-QWEN3.8-FLASH-NEXT-v2" }).profile?.match, "*qwen3.8-flash-next*");
 	});

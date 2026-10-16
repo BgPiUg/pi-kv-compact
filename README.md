@@ -98,7 +98,7 @@ Built-in profiles, from measurements:
 | Model | `reasoning` | `max_tokens` | Why |
 |---|---|---|---|
 | `*qwen3.8-flash-next*` | `inherit` | 16384 | Halogen 0.18.3 re-renders the prompt for any change to `thinking` or `reasoning_effort` (also from `medium` to `low` or `high`), and nothing is reused. Summaries of 236K–293K-token sessions took 2.0K–2.8K tokens |
-| `*Spark_X2.5_4B*` | `off` | 8192 | llama.cpp keeps the whole cache with reasoning off. With reasoning on (`medium`) one of three summaries of a 235K-token session ran past 16,384 tokens; the others took 2.8K and 3.8K |
+| `*Spark_X2.5_4B*` | `off` | 8192 | llama.cpp keeps the whole cache with reasoning off: a 235K-token session took a 2.3K-token summary in 5 min. With reasoning on (`medium`) one of four summaries ran past 16,384 tokens; the others took 2.8K–5.5K tokens and 6–12 min |
 
 `reasoning` has no levels: changing only the effort costs the cache on Halogen just as `off`
 does, and buys nothing over `off` where the cache survives.
