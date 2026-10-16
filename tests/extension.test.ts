@@ -200,6 +200,22 @@ describe("hot compaction", () => {
 		assert.equal(body.reasoning_effort, "none");
 	});
 
+	it("turns reasoning off for chat-template models as pi does: enable_thinking false, effort omitted", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		const kwargs = { enable_thinking: true, preserve_thinking: true, reasoning_effort: "medium" };
+		const p = { ...payload(), chat_template_kwargs: kwargs };
+		delete (p as any).thinking;
+		delete (p as any).reasoning_effort;
+		captureTurn(handlers, c, p);
+		const { impl, calls } = goodStream();
+		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		const body = JSON.parse(calls[0].init.body);
+		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false, preserve_thinking: true });
+		assert.equal("thinking" in body || "reasoning_effort" in body, false, "no dialect pi did not use");
+		assert.deepEqual(kwargs, { enable_thinking: true, preserve_thinking: true, reasoning_effort: "medium" }, "the captured payload is not mutated");
+	});
+
 	it("asks to leave out retried call mistakes but keep real failures, unless turned off", async () => {
 		assert.match(RETRIED_FAILURES, /Record only the call that worked/);
 		assert.match(RETRIED_FAILURES, /failing tests or builds, timeouts and hangs/);

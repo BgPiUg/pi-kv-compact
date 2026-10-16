@@ -40,7 +40,10 @@ function reasoningOff(body: any): void {
 	if (body.thinking && typeof body.thinking === "object") body.thinking = { type: "disabled" };
 	if ("enable_thinking" in body) body.enable_thinking = false;
 	if (body.chat_template_kwargs && "enable_thinking" in body.chat_template_kwargs) {
-		body.chat_template_kwargs = { ...body.chat_template_kwargs, enable_thinking: false };
+		// As pi sends thinking "off" for chat-template models: enable_thinking false, and the
+		// effort omitted (the Qwen 3.8 thinking-level overrides mark it omitWhenOff).
+		const { reasoning_effort: _effort, ...kwargs } = body.chat_template_kwargs;
+		body.chat_template_kwargs = { ...kwargs, enable_thinking: false };
 	}
 	if (body.reasoning && typeof body.reasoning === "object") body.reasoning = { ...body.reasoning, effort: "none" };
 }
