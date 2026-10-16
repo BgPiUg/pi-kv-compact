@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
 import { FALLBACK_ENTRY, parseThreshold, sessionStats } from "../extensions/commands.ts";
+import { globMatch, PROFILES } from "../extensions/profiles.ts";
 import piHotCompact, { hotCompact, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, dropRetriedFailures: true };
@@ -341,14 +342,71 @@ describe("settings", () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
+	const values = ({ enabled, reasoning, maxTokens, dropRetriedFailures }: any) => ({ enabled, reasoning, maxTokens, dropRetriedFailures });
+	const write = (block: any) => writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": block }));
+	const halogen = { provider: "halogen-flash-server", id: "halogen-qwen3.8-flash-next" };
+	const spark = { provider: "llamacpp-n5", id: "Spark_X2.5_4B-Q8_0-256K_1" };
+
 	it("defaults without a settings file", () => {
-		assert.deepEqual(readSettings(), { enabled: true, reasoning: "inherit", maxTokens: 16384, dropRetriedFailures: true });
+		const s = readSettings();
+		assert.deepEqual(values(s), { enabled: true, reasoning: "inherit", maxTokens: 16384, dropRetriedFailures: true });
+		assert.deepEqual(Object.values(s.sources), ["default", "default", "default", "default"]);
+		assert.equal(readSettings({ provider: "x", id: "unknown" }).profile, undefined);
 	});
 	it("reads the pi-hot-compact block and ignores bad values", () => {
-		writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": { enabled: false, reasoning: "off", max_tokens: 4096, drop_retried_failures: false } }));
-		assert.deepEqual(readSettings(), { enabled: false, reasoning: "off", maxTokens: 4096, dropRetriedFailures: false });
-		writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": { reasoning: "loud", max_tokens: -3 } }));
-		assert.deepEqual(readSettings(), { enabled: true, reasoning: "inherit", maxTokens: 16384, dropRetriedFailures: true });
+		write({ enabled: false, reasoning: "off", max_tokens: 4096, drop_retried_failures: false });
+		assert.deepEqual(values(readSettings()), { enabled: false, reasoning: "off", maxTokens: 4096, dropRetriedFailures: false });
+		assert.equal(readSettings().sources.maxTokens, "settings");
+		write({ reasoning: "loud", max_tokens: -3, enabled: "no", drop_retried_failures: 0 });
+		assert.deepEqual(values(readSettings()), { enabled: true, reasoning: "inherit", maxTokens: 16384, dropRetriedFailures: true });
+	});
+	it("matches globs on provider/model", () => {
+		assert.ok(globMatch("*/m?", "p/m1"));
+		assert.ok(!globMatch("*/m?", "p/m12"));
+		assert.ok(globMatch("p.x/*", "p.x/a"));
+		assert.ok(!globMatch("p.x/*", "pyx/a"), "dots are literal");
+		assert.ok(globMatch("*Qwen3.8*", "a/qwen3.8-flash"));
+		for (const profile of PROFILES) assert.ok(profile.note.length > 0 && profile.match.includes("*"));
+	});
+	it("applies the built-in profile of a measured model", () => {
+		const s = readSettings(spark);
+		assert.deepEqual(values(s), { enabled: true, reasoning: "off", maxTokens: 8192, dropRetriedFailures: true });
+		assert.equal(s.sources.reasoning, "profile *Spark_X2.5_4B*");
+		assert.equal(s.sources.dropRetriedFailures, "default");
+		assert.match(s.profile!.note, /reasoning off keeps the whole cache/);
+		assert.equal(readSettings(halogen).reasoning, "inherit", "Halogen loses its cache with reasoning off");
+		assert.equal(readSettings({ provider: "other", id: "HALOGEN-QWEN3.8-FLASH-NEXT-v2" }).profile?.match, "*qwen3.8-flash-next*");
+	});
+	it("user settings override the profile, and a model entry overrides both", () => {
+		write({ max_tokens: 12000, models: { "*spark*": { max_tokens: 6000 }, "llamacpp-n5/Spark_X2.5_4B-Q8_0-256K_1": { reasoning: "inherit" } } });
+		const s = readSettings(spark);
+		// The exact key wins over a glob; a model entry only sets what it names.
+		assert.deepEqual(values(s), { enabled: true, reasoning: "inherit", maxTokens: 12000, dropRetriedFailures: true });
+		assert.equal(s.sources.reasoning, 'settings models["llamacpp-n5/Spark_X2.5_4B-Q8_0-256K_1"]');
+		assert.equal(s.sources.maxTokens, "settings");
+		write({ models: { "*spark*": { max_tokens: 6000, bogus: 1 }, "*": { enabled: false } } });
+		assert.equal(readSettings(spark).maxTokens, 6000, "the first matching glob applies");
+		assert.equal(readSettings(spark).enabled, true);
+		assert.equal(readSettings(halogen).enabled, false);
+		assert.equal(readSettings().enabled, true, "model entries need a model");
+	});
+	it("compaction uses the settings of the current model", async () => {
+		write({ models: { "p1/m1": { max_tokens: 777, reasoning: "off" } } });
+		resetState();
+		const { handlers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const { impl, calls } = goodStream();
+		const original = globalThis.fetch;
+		globalThis.fetch = impl;
+		try {
+			await handlers.get("session_before_compact")!(compactEvent(), c);
+		} finally {
+			globalThis.fetch = original;
+		}
+		const body = JSON.parse(calls[0].init.body);
+		assert.equal(body.max_completion_tokens, 777);
+		assert.equal(body.reasoning_effort, "none");
 	});
 });
 
@@ -382,9 +440,16 @@ describe("/hot-compact", () => {
 		for (const args of ["", "status", "  status  "]) {
 			const out = await run(args);
 			assert.match(out, /captured request: m1, 2 messages, 1 since/);
-			assert.match(out, /drop_retried_failures true/);
+			assert.match(out, /pi-hot-compact for p1\/m1: enabled, reasoning inherit, max_tokens 16384, drop_retried_failures true/);
 			assert.match(out, /this session: no compactions yet/);
 		}
+	});
+
+	it("status shows where each setting comes from, and the model's profile", async () => {
+		writeFileSync(settingsFile(), JSON.stringify({ "pi-hot-compact": { models: { "*spark*": { max_tokens: 6000 } } } }));
+		const out = await run("status", { model: { ...ctx().model, provider: "llamacpp-n5", id: "Spark_X2.5_4B-Q8_0-256K_1" } });
+		assert.match(out, /for llamacpp-n5\/Spark_X2\.5_4B-Q8_0-256K_1: enabled, reasoning off \(profile \*Spark_X2\.5_4B\*\), max_tokens 6000 \(settings models\["\*spark\*"\]\), drop_retried_failures true/);
+		assert.match(out, /profile \*Spark_X2\.5_4B\*: llama\.cpp on n5-pro/);
 	});
 
 	it("help, and an unknown option, list the options", async () => {

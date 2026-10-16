@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir, describeThreshold, FALLBACK_ENTRY, HELP, parseThreshold, SUBCOMMANDS, sessionStats, setThreshold, threshold } from "./commands.ts";
 import { encodeMessages, Unencodable } from "./encode.ts";
+import { globMatch, type ModelSettings, PROFILES } from "./profiles.ts";
 import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary } from "./request.ts";
 
 /** Pi's own summarization requests start with this system prompt; they are not agent turns. */
@@ -81,32 +82,67 @@ export function summaryInstruction(hasPreviousSummary: boolean, customInstructio
 	return text;
 }
 
+type Key = "enabled" | "reasoning" | "maxTokens" | "dropRetriedFailures";
+
 interface Settings {
 	enabled: boolean;
 	reasoning: ReasoningMode;
 	maxTokens: number;
 	dropRetriedFailures: boolean;
+	/** Where each value comes from: "default", "profile <glob>", "settings" or "settings models[<key>]". */
+	sources: Record<Key, string>;
+	/** The built-in profile that matched the model, if any. */
+	profile?: { match: string; note: string };
+}
+
+const DEFAULTS = { enabled: true, reasoning: "inherit" as ReasoningMode, maxTokens: 16384, dropRetriedFailures: true };
+
+/** The valid values of one settings layer, in the settings file's names. Invalid ones are ignored. */
+function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
+	const out: Partial<Record<Key, any>> = {};
+	if (!block || typeof block !== "object") return out;
+	if (typeof block.enabled === "boolean") out.enabled = block.enabled;
+	if (block.reasoning === "inherit" || block.reasoning === "off") out.reasoning = block.reasoning;
+	if (Number.isInteger(block.max_tokens) && (block.max_tokens as number) > 0) out.maxTokens = block.max_tokens;
+	if (typeof block.drop_retried_failures === "boolean") out.dropRetriedFailures = block.drop_retried_failures;
+	return out;
 }
 
 /**
- * The `pi-hot-compact` block of pi's settings.json: enabled, reasoning ("inherit", the default,
- * or "off"), max_tokens, drop_retried_failures. Reasoning "off" is faster but loses the cache on
- * some servers (Halogen).
+ * The `pi-hot-compact` block of pi's settings.json, resolved for a model: the defaults, then
+ * the first built-in profile matching `<provider>/<model id>` (profiles.ts), then the block's
+ * own values, then its `models` entry for the model (the exact key, else the first matching
+ * glob). Keys: enabled, reasoning ("inherit" or "off"), max_tokens, drop_retried_failures.
+ * Reasoning "off" is faster but loses the cache on some servers (Halogen).
  */
-export function readSettings(): Settings {
+export function readSettings(model?: { provider?: string; id?: string }): Settings {
 	let block: any = {};
 	try {
 		block = JSON.parse(readFileSync(join(agentDir(), "settings.json"), "utf8"))["pi-hot-compact"] ?? {};
 	} catch {
 		// No settings file, or not JSON: defaults.
 	}
-	const maxTokens = Number(block.max_tokens);
-	return {
-		enabled: block.enabled !== false,
-		reasoning: block.reasoning === "off" ? "off" : "inherit",
-		maxTokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : 16384,
-		dropRetriedFailures: block.drop_retried_failures !== false,
+	const settings: Settings = {
+		...DEFAULTS,
+		sources: { enabled: "default", reasoning: "default", maxTokens: "default", dropRetriedFailures: "default" },
 	};
+	const apply = (values: Partial<Record<Key, any>>, source: string) => {
+		for (const [k, v] of Object.entries(values) as [Key, any][]) {
+			(settings as any)[k] = v;
+			settings.sources[k] = source;
+		}
+	};
+	const key = model?.id ? `${model.provider}/${model.id}` : undefined;
+	const profile = key ? PROFILES.find((p) => globMatch(p.match, key)) : undefined;
+	if (profile) {
+		apply(layer(profile), `profile ${profile.match}`);
+		settings.profile = { match: profile.match, note: profile.note };
+	}
+	apply(layer(block), "settings");
+	const models = block.models && typeof block.models === "object" ? block.models : {};
+	const userKey = key && (key in models ? key : Object.keys(models).find((k) => globMatch(k, key)));
+	if (userKey) apply(layer(models[userKey]), `settings models["${userKey}"]`);
+	return settings;
 }
 
 /** pi's computeFileLists + formatFileOperations. */
@@ -322,9 +358,11 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 	};
 }
 
+const from = (s: Settings, k: Key) => (s.sources[k] === "default" ? "" : ` (${s.sources[k]})`);
+
 /** The `status` report: settings, the captured request, encoder checks and session statistics. */
 function status(ctx: any): string {
-	const s = readSettings();
+	const s = readSettings(ctx.model);
 	const c = state.checks;
 	let entries: any[] = [];
 	try {
@@ -333,8 +371,14 @@ function status(ctx: any): string {
 		// No session (an in-memory run): no statistics.
 	}
 	return [
-		`pi-hot-compact: ${s.enabled ? "enabled" : "disabled"}, reasoning ${s.reasoning}, max_tokens ${s.maxTokens}, ` +
-			`drop_retried_failures ${s.dropRetriedFailures}`,
+		`pi-hot-compact${ctx.model?.id ? ` for ${ctx.model.provider}/${ctx.model.id}` : ""}: ` +
+			[
+				`${s.enabled ? "enabled" : "disabled"}${from(s, "enabled")}`,
+				`reasoning ${s.reasoning}${from(s, "reasoning")}`,
+				`max_tokens ${s.maxTokens}${from(s, "maxTokens")}`,
+				`drop_retried_failures ${s.dropRetriedFailures}${from(s, "dropRetriedFailures")}`,
+			].join(", "),
+		...(s.profile ? [`profile ${s.profile.match}: ${s.profile.note}`] : []),
 		`captured request: ${state.payload ? `${state.payload.model}, ${state.payload.messages.length} messages, ${state.since.length} since` : "none"}`,
 		`encoder checks: ${c.ok} matched, ${c.mismatched} differed, ${c.unencodable} skipped${c.firstMismatch ? `\nfirst difference: ${c.firstMismatch}` : ""}`,
 		`last compaction in this process: ${state.last ?? "none"}`,
@@ -347,11 +391,11 @@ function thresholdCommand(arg: string, ctx: any): string {
 	const model = ctx.model;
 	if (!model) return "no model selected";
 	const cwd = ctx.cwd ?? process.cwd();
-	if (arg === "") return describeThreshold(threshold(model, cwd), readSettings().maxTokens, ctx.getContextUsage?.());
+	if (arg === "") return describeThreshold(threshold(model, cwd), readSettings(model).maxTokens, ctx.getContextUsage?.());
 	const fraction = parseThreshold(arg);
 	if (fraction === undefined) return `not a threshold: ${arg} (use a percentage of the context window, 1–99%, e.g. 75%)`;
 	const { file, shadowed } = setThreshold(model, fraction, cwd);
-	const lines = [`saved in ${file}`, describeThreshold(threshold(model, cwd), readSettings().maxTokens, ctx.getContextUsage?.())];
+	const lines = [`saved in ${file}`, describeThreshold(threshold(model, cwd), readSettings(model).maxTokens, ctx.getContextUsage?.())];
 	if (shadowed) lines.push(`warning: ${shadowed} still decides it`);
 	lines.push("pi reads it at start: /reload applies it to this session; new pi processes use it");
 	return lines.join("\n");
@@ -384,7 +428,7 @@ export default function piHotCompact(pi: any): void {
 		if (event?.message) state.since.push(event.message);
 	});
 
-	pi.on("session_before_compact", (event: any, ctx: any) => hotCompact(event, ctx, readSettings()));
+	pi.on("session_before_compact", (event: any, ctx: any) => hotCompact(event, ctx, readSettings(ctx.model)));
 
 	pi.registerCommand?.("hot-compact", {
 		description: "pi-hot-compact: status (default), threshold [N%], help",

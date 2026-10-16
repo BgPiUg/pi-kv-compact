@@ -72,6 +72,38 @@ Under `"pi-hot-compact"` in `settings.json`:
 | `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp with Spark it changed only the generation prefix (all reused) |
 | `max_tokens` | `16384` | Cap for reasoning plus summary. A summary that hits it is discarded and pi's compaction runs |
 | `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
+| `models` | | Per-model values of the settings above, keyed by `<provider>/<model id>` or a glob on it (`*`, `?`, case-insensitive) |
+
+The right values depend on the model and the server, so they resolve per model, each one
+separately, in this order (later wins):
+
+1. the defaults above;
+2. the first built-in profile (`extensions/profiles.ts`) whose glob matches the model;
+3. the settings at the top of the block;
+4. the block's `models` entry for the model: its exact key, else the first glob that matches.
+
+```json
+{
+  "pi-hot-compact": {
+    "models": {
+      "llamacpp-n5/*": { "reasoning": "off", "max_tokens": 8192 },
+      "halogen-flash-server/halogen-qwen3.8-flash-next": { "max_tokens": 24576 }
+    }
+  }
+}
+```
+
+Built-in profiles, from measurements:
+
+| Model | `reasoning` | `max_tokens` | Why |
+|---|---|---|---|
+| `*qwen3.8-flash-next*` | `inherit` | 16384 | Halogen 0.18.3 re-renders the prompt for any change to `thinking` or `reasoning_effort` (also from `medium` to `low` or `high`), and nothing is reused. Summaries of 236K–293K-token sessions took 2.0K–2.8K tokens |
+| `*Spark_X2.5_4B*` | `off` | 8192 | llama.cpp keeps the whole cache with reasoning off. With reasoning on (`medium`) one of three summaries of a 235K-token session ran past 16,384 tokens; the others took 2.8K and 3.8K |
+
+`reasoning` has no levels: changing only the effort costs the cache on Halogen just as `off`
+does, and buys nothing over `off` where the cache survives.
+
+`/hot-compact status` shows the values for the current model and where each one comes from.
 
 ## Commands
 
