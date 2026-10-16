@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
-import piHotCompact, { hotCompact, readSettings, resetState, state, summaryInstruction } from "../extensions/index.ts";
+import { FALLBACK_ENTRY, parseThreshold, sessionStats } from "../extensions/commands.ts";
+import piHotCompact, { hotCompact, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
 
-const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384 };
+const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, dropRetriedFailures: true };
 const ts = 1_792_000_000_000;
 
 /** The request pi sent last, as before_provider_request shows it. */
@@ -37,11 +38,13 @@ const finalReply = {
 function wire() {
 	const handlers = new Map<string, Function>();
 	const commands = new Map<string, any>();
+	const entries: any[] = [];
 	piHotCompact({
 		on: (name: string, fn: Function) => handlers.set(name, fn),
 		registerCommand: (name: string, spec: any) => commands.set(name, spec),
+		appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
 	});
-	return { handlers, commands };
+	return { handlers, commands, entries };
 }
 
 function ctx(overrides: any = {}) {
@@ -53,6 +56,7 @@ function ctx(overrides: any = {}) {
 		model: {
 			api: "openai-completions",
 			id: "m1",
+			provider: "p1",
 			baseUrl: "http://server/v1/",
 			contextWindow: 100_000,
 			cost: { input: 5, output: 25, cacheRead: 0.5 },
@@ -195,6 +199,24 @@ describe("hot compaction", () => {
 		assert.equal(body.reasoning_effort, "none");
 	});
 
+	it("asks to leave out retried call mistakes but keep real failures, unless turned off", async () => {
+		assert.match(RETRIED_FAILURES, /Record only the call that worked/);
+		assert.match(RETRIED_FAILURES, /failing tests or builds, timeouts and hangs/);
+		assert.ok(summaryInstruction(false).includes(RETRIED_FAILURES));
+		assert.ok(summaryInstruction(true, "x").indexOf(RETRIED_FAILURES) < summaryInstruction(true, "x").indexOf("Additional focus"));
+		assert.ok(!summaryInstruction(false, undefined, false).includes(RETRIED_FAILURES));
+		for (const drop of [true, false]) {
+			resetState();
+			const { handlers } = wire();
+			const c = ctx();
+			captureTurn(handlers, c);
+			const { impl, calls } = goodStream();
+			const result = await hotCompact(compactEvent(), c, { ...SETTINGS, dropRetriedFailures: drop }, impl);
+			assert.equal(JSON.parse(calls[0].init.body).messages.at(-1).content.includes(RETRIED_FAILURES), drop);
+			assert.equal(result.compaction.details.hotCompact.dropRetriedFailures, drop);
+		}
+	});
+
 	it("asks for an update when there is a previous summary, with any extra focus", () => {
 		assert.match(summaryInstruction(true, "the parser"), /begins with a summary of earlier, compacted work/);
 		assert.match(summaryInstruction(true, "the parser"), /Additional focus: the parser$/);
@@ -216,11 +238,15 @@ describe("falls back to pi's compaction", () => {
 	beforeEach(() => resetState());
 
 	const fallsBack = async (why: RegExp, setup: (h: Map<string, Function>, c: any) => any, event = compactEvent(), stream = goodStream()) => {
-		const { handlers } = wire();
+		const { handlers, entries } = wire();
 		const c = setup(handlers, ctx()) ?? ctx();
 		const result = await hotCompact(event, c, SETTINGS, stream.impl);
 		assert.equal(result, undefined);
 		assert.match(c.messages.at(-1) ?? "", why);
+		// Recorded in the session for /hot-compact's statistics.
+		assert.equal(entries.length, 1);
+		assert.equal(entries[0].customType, FALLBACK_ENTRY);
+		assert.match(entries[0].data.reason, why);
 	};
 
 	it("on overflow recovery", () => fallsBack(/context overflow/, (h, c) => (captureTurn(h, c), c), compactEvent({ reason: "overflow" })));
@@ -316,21 +342,142 @@ describe("settings", () => {
 	});
 
 	it("defaults without a settings file", () => {
-		assert.deepEqual(readSettings(), { enabled: true, reasoning: "inherit", maxTokens: 16384 });
+		assert.deepEqual(readSettings(), { enabled: true, reasoning: "inherit", maxTokens: 16384, dropRetriedFailures: true });
 	});
 	it("reads the pi-hot-compact block and ignores bad values", () => {
-		writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": { enabled: false, reasoning: "off", max_tokens: 4096 } }));
-		assert.deepEqual(readSettings(), { enabled: false, reasoning: "off", maxTokens: 4096 });
+		writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": { enabled: false, reasoning: "off", max_tokens: 4096, drop_retried_failures: false } }));
+		assert.deepEqual(readSettings(), { enabled: false, reasoning: "off", maxTokens: 4096, dropRetriedFailures: false });
 		writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": { reasoning: "loud", max_tokens: -3 } }));
-		assert.deepEqual(readSettings(), { enabled: true, reasoning: "inherit", maxTokens: 16384 });
+		assert.deepEqual(readSettings(), { enabled: true, reasoning: "inherit", maxTokens: 16384, dropRetriedFailures: true });
 	});
 });
 
-it("/hot-compact reports the state", async () => {
-	resetState();
-	const { handlers, commands } = wire();
-	const c = ctx();
-	captureTurn(handlers, c);
-	await commands.get("hot-compact").handler("", c);
-	assert.match(c.messages.at(-1)!, /captured request: m1, 2 messages, 1 since/);
+describe("/hot-compact", () => {
+	let dir: string;
+	let cwd: string;
+	let saved: string | undefined;
+	const settingsFile = () => join(dir, "settings.json");
+	beforeEach(() => {
+		resetState();
+		dir = mkdtempSync(join(tmpdir(), "hot-compact-"));
+		cwd = mkdtempSync(join(tmpdir(), "hot-compact-cwd-"));
+		saved = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+	});
+	afterEach(() => {
+		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = saved;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	const run = async (args: string, over: any = {}) => {
+		const { handlers, commands } = wire();
+		const c = ctx({ cwd, getContextUsage: () => ({ tokens: 40_000, percent: 40, contextWindow: 100_000 }), ...over });
+		captureTurn(handlers, c);
+		await commands.get("hot-compact").handler(args, c);
+		return c.messages.at(-1)!;
+	};
+
+	it("status is the default, with the captured request and settings", async () => {
+		for (const args of ["", "status", "  status  "]) {
+			const out = await run(args);
+			assert.match(out, /captured request: m1, 2 messages, 1 since/);
+			assert.match(out, /drop_retried_failures true/);
+			assert.match(out, /this session: no compactions yet/);
+		}
+	});
+
+	it("help, and an unknown option, list the options", async () => {
+		for (const args of ["help", "bogus"]) {
+			const out = await run(args);
+			for (const option of ["[status]", "threshold", "threshold 75%", "help"]) assert.ok(out.includes(`/hot-compact ${option}`), option);
+		}
+		assert.match(await run("bogus"), /^unknown option: bogus/);
+	});
+
+	it("completes the subcommands", () => {
+		const { commands } = wire();
+		const complete = commands.get("hot-compact").getArgumentCompletions;
+		assert.deepEqual(complete("th").map((i: any) => i.value), ["threshold"]);
+		assert.equal(complete("zz"), null);
+	});
+
+	it("threshold shows pi's default, the global setting and a model override, as pi resolves them", async () => {
+		assert.match(await run("threshold"), /p1\/m1: compacts above 83,616 of 100,000 tokens \(83\.6%\); reserveTokens 16,384 from pi's default/);
+		assert.match(await run("threshold"), /context now: 40,000 tokens \(40%\)/);
+		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 30_000 } }));
+		assert.match(await run("threshold"), /above 70,000 .* from global compaction\.reserveTokens/);
+		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 30_000, modelOverrides: { "p1/m1": { reserveTokens: 25_000 } } } }));
+		assert.match(await run("threshold"), /above 75,000 .* from global compaction\.modelOverrides\["p1\/m1"\]\.reserveTokens/);
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ compaction: { reserveTokens: 50_000 } }));
+		assert.match(await run("threshold"), /above 75,000/, "a global model override beats a project ordinary setting");
+		writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ compaction: { modelOverrides: { "p1/m1": { reserveTokens: 50_000 } } } }));
+		assert.match(await run("threshold"), /above 50,000 .* from project/);
+	});
+
+	it("threshold warns when the summary would not fit", async () => {
+		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 8000 } }));
+		assert.match(await run("threshold"), /warning: reserveTokens is below max_tokens \+ 1024/);
+	});
+
+	it("threshold N% writes the model override and keeps everything else", async () => {
+		writeFileSync(settingsFile(), JSON.stringify({ theme: "system", packages: ["a"], compaction: { enabled: true, modelOverrides: { "p1/m1": { keepRecentTokens: 9 }, "x/y": { reserveTokens: 1 } } } }));
+		const out = await run("threshold 75%");
+		assert.match(out, /saved in .*settings\.json/);
+		assert.match(out, /compacts above 75,000 of 100,000 tokens \(75%\)/);
+		assert.match(out, /\/reload applies it/);
+		const written = JSON.parse(readFileSync(settingsFile(), "utf8"));
+		assert.deepEqual(written, {
+			theme: "system",
+			packages: ["a"],
+			compaction: { enabled: true, modelOverrides: { "p1/m1": { keepRecentTokens: 9, reserveTokens: 25_000 }, "x/y": { reserveTokens: 1 } } },
+		});
+		assert.equal(existsSync(`${settingsFile()}.lock`), false, "the lock is released");
+		await run("threshold 0.9");
+		assert.equal(JSON.parse(readFileSync(settingsFile(), "utf8")).compaction.modelOverrides["p1/m1"].reserveTokens, 10_000);
+	});
+
+	it("threshold N% creates the settings file, and says when a project setting still wins", async () => {
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ compaction: { modelOverrides: { "p1/m1": { reserveTokens: 50_000 } } } }));
+		const out = await run("threshold 80");
+		assert.equal(JSON.parse(readFileSync(settingsFile(), "utf8")).compaction.modelOverrides["p1/m1"].reserveTokens, 20_000);
+		assert.match(out, /warning: project compaction\.modelOverrides\["p1\/m1"\]\.reserveTokens still decides it/);
+	});
+
+	it("threshold refuses bad values and a broken settings file, without writing", async () => {
+		for (const bad of ["0%", "100%", "150", "abc", "-5%"]) assert.match(await run(`threshold ${bad}`), /not a threshold/);
+		assert.equal(existsSync(settingsFile()), false);
+		writeFileSync(settingsFile(), "{ broken");
+		assert.match(await run("threshold 75%"), /^\/hot-compact threshold: /);
+		assert.equal(readFileSync(settingsFile(), "utf8"), "{ broken");
+		assert.match(await run("threshold", { model: undefined }), /no model selected/);
+	});
+
+	it("parses thresholds", () => {
+		assert.equal(parseThreshold("75%"), 0.75);
+		assert.equal(parseThreshold("75"), 0.75);
+		assert.equal(parseThreshold("0.75"), 0.75);
+		assert.equal(parseThreshold(" 62.5 % "), 0.625);
+		assert.equal(parseThreshold("1"), undefined); // 1 means 1%? 100%? Neither is a useful trigger.
+	});
+
+	it("status reports statistics from the session's compactions and fallbacks", async () => {
+		const entries = [
+			{ type: "compaction", fromHook: true, tokensBefore: 400_000, details: { hotCompact: { promptTokens: 401_000, cachedTokens: 400_000, completionTokens: 5000, ms: 60_000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 300_000, details: { hotCompact: { promptTokens: 301_000, cachedTokens: 299_000, completionTokens: 3000, ms: 30_000 } } },
+			{ type: "custom", customType: FALLBACK_ENTRY, data: { reason: "no request captured in this process" } },
+			{ type: "compaction", fromHook: false, tokensBefore: 500_000, usage: { input: 86_870, output: 6135, cacheRead: 64 } },
+			{ type: "custom", customType: FALLBACK_ENTRY, data: { reason: "no request captured in this process" } },
+			{ type: "custom", customType: "other", data: {} },
+			{ type: "compaction", fromHook: true, tokensBefore: 1 },
+		];
+		const out = await run("status", { sessionManager: { getEntries: () => entries } });
+		assert.match(out, /this session: 4 compactions, 2 hot, 1 by pi, 1 by another extension/);
+		assert.match(out, /hot: 350,000 tokens → 4,000-token summary on average; reused 699,000 of 702,000 prompt tokens \(99\.6%\); 45\.0 s average, 1m30s total/);
+		assert.match(out, /pi: 500,000 tokens → 6,135 output tokens on average; prompts 86,934 tokens, 64 cached \(0\.1%\)/);
+		assert.match(out, /fell back 2×: no request captured in this process \(2×\)/);
+		assert.deepEqual(sessionStats([]), ["this session: no compactions yet"]);
+	});
 });

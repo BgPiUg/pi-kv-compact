@@ -15,6 +15,13 @@ and the model summarizes the full context it was working in, tool calls and reas
 Everything else stays pi's: when to compact, the cut point, the kept tail (`keepRecentTokens`),
 split turns, the compaction entry. Only the summary request changes.
 
+The summary uses pi's format, with one addition: it leaves out tool calls that were mistakes in
+the call itself and that a later call did correctly (misnamed arguments, edit text that did not
+match, a script with a syntax error), and keeps failures that are facts about the project
+(failing tests, hangs, missing commands, abandoned approaches). Models such as Qwen 3.8 often
+get a call wrong and fix it a try or two later; listing those attempts in the summary costs room
+and invites the same mistakes. `drop_retried_failures: false` turns this off.
+
 ## Measured
 
 Three `read` turns (PRD.md, two pi docs), then a compaction, then a question only the summary can
@@ -37,8 +44,8 @@ scratch, but that is not measured yet.
 ## Install
 
 Add the directory to `packages` in `~/.pi/agent/settings.json`, and set the trigger with pi's own
-per-model override. `reserveTokens` is what pi keeps free, so 25% of a 524,288 window compacts at
-75%, leaving room to write the summary:
+per-model override (or `/hot-compact threshold 75%`). `reserveTokens` is what pi keeps free, so
+25% of a 524,288 window compacts at 75%, leaving room to write the summary:
 
 ```json
 {
@@ -64,8 +71,32 @@ Under `"pi-hot-compact"` in `settings.json`:
 | `enabled` | `true` | `false` leaves every compaction to pi |
 | `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp with Spark it changed only the generation prefix (all reused) |
 | `max_tokens` | `16384` | Cap for reasoning plus summary. A summary that hits it is discarded and pi's compaction runs |
+| `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
 
-`/hot-compact` shows the captured request, the encoder checks and the last compaction.
+## Commands
+
+```
+/hot-compact [status]        state, settings and this session's compaction statistics
+/hot-compact threshold       when pi compacts with the current model
+/hot-compact threshold 75%   compact at 75% of the context window (saved in settings.json)
+/hot-compact help            this list
+```
+
+`status` shows the settings, the captured request, the encoder checks, and statistics read from
+the session file, so they cover earlier `pi -p` runs of the same session too: how many
+compactions were hot, by pi or by another extension; for hot ones the average size before and
+after, the share of prompt tokens the server reused, and the time; for pi's own the prompt sizes;
+and why the hot path fell back (each fallback is recorded as a `hot-compact-fallback` session
+entry, which is not sent to the model).
+
+`threshold` resolves pi's `reserveTokens` the way pi does (a project `.pi/settings.json` over the
+global one, a model override over the ordinary setting, then pi's default 16,384) and shows the
+context size above which pi compacts. `threshold 75%` (also `75` or `0.75`) writes
+`compaction.modelOverrides["<provider>/<model>"].reserveTokens` in the global settings.json,
+keeping the rest of the file, and says if a project setting still wins. Pi reads its settings at
+start, so `/reload` applies the change to the running session; new pi processes use it. It warns
+when `reserveTokens` is below `max_tokens` + 1,024, where the summary has no room and pi's
+compaction runs instead.
 
 ## When it falls back to pi's compaction
 

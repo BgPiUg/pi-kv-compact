@@ -12,8 +12,8 @@
  */
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { agentDir, describeThreshold, FALLBACK_ENTRY, HELP, parseThreshold, SUBCOMMANDS, sessionStats, setThreshold, threshold } from "./commands.ts";
 import { encodeMessages, Unencodable } from "./encode.ts";
 import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary } from "./request.ts";
 
@@ -49,8 +49,23 @@ const FORMAT = `## Goal
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
+/**
+ * Qwen-style models often get a call wrong and fix it on the next try or two. Those attempts
+ * say nothing about the project, and a summary that lists them invites the same mistakes.
+ * Failures that are facts (a failing test, a hang, a missing command) must stay.
+ */
+export const RETRIED_FAILURES =
+	"Leave out failed tool calls that were mistakes in the call itself and that a later call then did " +
+	"correctly: invalid or misnamed arguments, a mistyped path, edit text that did not match the file, a " +
+	"script with a syntax error or a wrong API name, a file used before it was written. Record only the " +
+	"call that worked. Also leave out non-zero exits that were not failures (grep finding nothing, a " +
+	"process killed on purpose). Keep failures that are facts about the project or the environment: " +
+	"failing tests or builds, timeouts and hangs, files or commands that do not exist here, approaches " +
+	"that were tried and abandoned, and errors that are still unresolved. If the same kind of call " +
+	"mistake happened repeatedly, note the correct usage once under Critical Context.";
+
 /** The instruction appended as the last user message. Same format as pi's own summaries. */
-export function summaryInstruction(hasPreviousSummary: boolean, customInstructions?: string): string {
+export function summaryInstruction(hasPreviousSummary: boolean, customInstructions?: string, dropRetriedFailures = true): string {
 	const lead = hasPreviousSummary
 		? "The conversation above begins with a summary of earlier, compacted work, followed by newer messages. " +
 			"Create an updated structured context checkpoint that another LLM will use to continue the work: keep " +
@@ -61,6 +76,7 @@ export function summaryInstruction(hasPreviousSummary: boolean, customInstructio
 	let text =
 		"STOP working on the task. Do not call tools and do not continue the conversation: ONLY output the " +
 		`summary.\n\n${lead}\n\nUse this EXACT format:\n\n${FORMAT}`;
+	if (dropRetriedFailures) text += `\n\n${RETRIED_FAILURES}`;
 	if (customInstructions) text += `\n\nAdditional focus: ${customInstructions}`;
 	return text;
 }
@@ -69,17 +85,18 @@ interface Settings {
 	enabled: boolean;
 	reasoning: ReasoningMode;
 	maxTokens: number;
+	dropRetriedFailures: boolean;
 }
 
 /**
  * The `pi-hot-compact` block of pi's settings.json: enabled, reasoning ("inherit", the default,
- * or "off"), max_tokens. Reasoning "off" is faster but loses the cache on some servers (Halogen).
+ * or "off"), max_tokens, drop_retried_failures. Reasoning "off" is faster but loses the cache on
+ * some servers (Halogen).
  */
 export function readSettings(): Settings {
-	const dir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 	let block: any = {};
 	try {
-		block = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"))["pi-hot-compact"] ?? {};
+		block = JSON.parse(readFileSync(join(agentDir(), "settings.json"), "utf8"))["pi-hot-compact"] ?? {};
 	} catch {
 		// No settings file, or not JSON: defaults.
 	}
@@ -88,6 +105,7 @@ export function readSettings(): Settings {
 		enabled: block.enabled !== false,
 		reasoning: block.reasoning === "off" ? "off" : "inherit",
 		maxTokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : 16384,
+		dropRetriedFailures: block.drop_retried_failures !== false,
 	};
 }
 
@@ -210,10 +228,18 @@ function checkEncoding(ctx: any, previous: any, next: any): void {
 	}
 }
 
+/** Records a fallback in the session, for /hot-compact's statistics; set when pi loads the extension. */
+let appendEntry: ((customType: string, data: any) => void) | undefined;
+
 /** Skip the hot path: pi's own compaction runs instead. */
 function fallBack(ctx: any, why: string): undefined {
 	state.last = `fell back to pi's compaction: ${why}`;
 	notify(ctx, `${why}; using pi's compaction`);
+	try {
+		appendEntry?.(FALLBACK_ENTRY, { reason: why });
+	} catch {
+		// Statistics only.
+	}
 	return undefined;
 }
 
@@ -237,7 +263,7 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 		if (error instanceof Unencodable) return fallBack(ctx, `cannot encode ${error.message}`);
 		throw error;
 	}
-	const instruction = summaryInstruction(Boolean(prep.previousSummary), event.customInstructions);
+	const instruction = summaryInstruction(Boolean(prep.previousSummary), event.customInstructions, settings.dropRetriedFailures);
 	const body = buildSummaryBody(payload, appended, instruction, settings);
 
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
@@ -288,6 +314,7 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 					completionTokens: outcome.usage?.completion_tokens,
 					ms: outcome.ms,
 					reasoning: settings.reasoning,
+					dropRetriedFailures: settings.dropRetriedFailures,
 					encoderChecks: { ...state.checks },
 				},
 			},
@@ -295,7 +322,43 @@ export async function hotCompact(event: any, ctx: any, settings: Settings, fetch
 	};
 }
 
+/** The `status` report: settings, the captured request, encoder checks and session statistics. */
+function status(ctx: any): string {
+	const s = readSettings();
+	const c = state.checks;
+	let entries: any[] = [];
+	try {
+		entries = ctx.sessionManager?.getEntries?.() ?? [];
+	} catch {
+		// No session (an in-memory run): no statistics.
+	}
+	return [
+		`pi-hot-compact: ${s.enabled ? "enabled" : "disabled"}, reasoning ${s.reasoning}, max_tokens ${s.maxTokens}, ` +
+			`drop_retried_failures ${s.dropRetriedFailures}`,
+		`captured request: ${state.payload ? `${state.payload.model}, ${state.payload.messages.length} messages, ${state.since.length} since` : "none"}`,
+		`encoder checks: ${c.ok} matched, ${c.mismatched} differed, ${c.unencodable} skipped${c.firstMismatch ? `\nfirst difference: ${c.firstMismatch}` : ""}`,
+		`last compaction in this process: ${state.last ?? "none"}`,
+		...sessionStats(entries),
+	].join("\n");
+}
+
+/** `/hot-compact threshold [value]`: show pi's compaction threshold for the model, or set it. */
+function thresholdCommand(arg: string, ctx: any): string {
+	const model = ctx.model;
+	if (!model) return "no model selected";
+	const cwd = ctx.cwd ?? process.cwd();
+	if (arg === "") return describeThreshold(threshold(model, cwd), readSettings().maxTokens, ctx.getContextUsage?.());
+	const fraction = parseThreshold(arg);
+	if (fraction === undefined) return `not a threshold: ${arg} (use a percentage of the context window, 1–99%, e.g. 75%)`;
+	const { file, shadowed } = setThreshold(model, fraction, cwd);
+	const lines = [`saved in ${file}`, describeThreshold(threshold(model, cwd), readSettings().maxTokens, ctx.getContextUsage?.())];
+	if (shadowed) lines.push(`warning: ${shadowed} still decides it`);
+	lines.push("pi reads it at start: /reload applies it to this session; new pi processes use it");
+	return lines.join("\n");
+}
+
 export default function piHotCompact(pi: any): void {
+	appendEntry = typeof pi.appendEntry === "function" ? (type, data) => pi.appendEntry(type, data) : undefined;
 	pi.on("session_start", () => resetState());
 
 	pi.on("before_provider_headers", (event: any) => {
@@ -324,19 +387,28 @@ export default function piHotCompact(pi: any): void {
 	pi.on("session_before_compact", (event: any, ctx: any) => hotCompact(event, ctx, readSettings()));
 
 	pi.registerCommand?.("hot-compact", {
-		description: "Show pi-hot-compact's state: captured request, encoder checks, last compaction.",
-		handler: async (_args: string, ctx: any) => {
-			const s = readSettings();
-			const c = state.checks;
-			notify(
-				ctx,
-				[
-					`pi-hot-compact: ${s.enabled ? "enabled" : "disabled"}, reasoning ${s.reasoning}, max_tokens ${s.maxTokens}`,
-					`captured request: ${state.payload ? `${state.payload.model}, ${state.payload.messages.length} messages, ${state.since.length} since` : "none"}`,
-					`encoder checks: ${c.ok} matched, ${c.mismatched} differed, ${c.unencodable} skipped${c.firstMismatch ? `\nfirst difference: ${c.firstMismatch}` : ""}`,
-					`last compaction: ${state.last ?? "none"}`,
-				].join("\n"),
-			);
+		description: "pi-hot-compact: status (default), threshold [N%], help",
+		getArgumentCompletions: (prefix: string) => {
+			const items = SUBCOMMANDS.filter((c) => c.value.startsWith(prefix.trim()));
+			return items.length > 0 ? items : null;
+		},
+		handler: async (args: string, ctx: any) => {
+			const [sub = "status", ...rest] = (args ?? "").trim().split(/\s+/).filter(Boolean);
+			let text: string;
+			let level: "info" | "warning" | "error" = "info";
+			try {
+				if (sub === "status") text = status(ctx);
+				else if (sub === "threshold") text = thresholdCommand(rest.join(" "), ctx);
+				else if (sub === "help") text = HELP;
+				else {
+					text = `unknown option: ${sub}\n${HELP}`;
+					level = "warning";
+				}
+			} catch (error) {
+				text = `/hot-compact ${sub}: ${error instanceof Error ? error.message : String(error)}`;
+				level = "error";
+			}
+			notify(ctx, text, level);
 		},
 	});
 }
