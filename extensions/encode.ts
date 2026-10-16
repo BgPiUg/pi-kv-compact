@@ -14,6 +14,20 @@
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 const REASONING_FIELDS = ["reasoning", "reasoning_content", "reasoning_text"];
 
+/**
+ * A signature pi-ai may send as reasoning_details: JSON for a non-empty array of objects. pi-ai
+ * checks each detail's fields too; this is broader, so a near miss falls back, never diverges.
+ */
+function isStructuredSignature(signature: unknown): boolean {
+	if (typeof signature !== "string" || REASONING_FIELDS.includes(signature)) return false;
+	try {
+		const parsed = JSON.parse(signature);
+		return Array.isArray(parsed) && parsed.length > 0 && parsed.every((d) => typeof d === "object" && d !== null);
+	} catch {
+		return false;
+	}
+}
+
 /** pi-ai's sanitizeSurrogates: drop unpaired surrogates. */
 export function sanitize(text: string): string {
 	return text.replace(LONE_SURROGATE, "");
@@ -52,13 +66,14 @@ function encodeAssistant(msg: any): any | undefined {
 	const calls = msg.content.filter((b: any) => b.type === "toolCall");
 	if (calls.some((c: any) => c.thoughtSignature)) throw new Unencodable("tool call with thoughtSignature");
 	// pi-ai sends a structured signature as reasoning_details even when its thinking text is empty.
-	if (allThinking.some((b: any) => b.thinkingSignature && !REASONING_FIELDS.includes(b.thinkingSignature))) {
+	if (allThinking.some((b: any) => isStructuredSignature(b.thinkingSignature))) {
 		throw new Unencodable("structured reasoning signature");
 	}
 	if (text.length > 0) out.content = text;
 	if (thinking.length > 0) {
+		// The first block's signature names the field; pi-ai ignores any other signature.
 		const signature = thinking[0].thinkingSignature;
-		if (signature) out[signature] = thinking.map((b: any) => b.thinking).join("\n");
+		if (REASONING_FIELDS.includes(signature)) out[signature] = thinking.map((b: any) => b.thinking).join("\n");
 	}
 	if (calls.length > 0) {
 		out.tool_calls = calls.map((c: any) => ({

@@ -105,8 +105,10 @@ Built-in profiles, from measurements:
 sets `chat_template_kwargs.enable_thinking: false`, whatever pi sent: llama.cpp hands
 `reasoning_effort` to the chat template, and only some templates honor `"none"` (Spark X2.5 does;
 Ornith 1.5 still reasoned, about half as much). The server is recognized by its model list
-(`GET <baseUrl>/models` says `owned_by: "llamacpp"`), asked once per base URL; other servers do
-not get the field, since a strict one may reject it.
+(`GET <baseUrl>/models` says `owned_by: "llamacpp"`), asked once per base URL and model; other
+servers do not get the field, since a strict one may reject it. The compaction details record the
+answer and why (`llamaCpp`, `llamaCppReason`: the model's `owned_by`, an HTTP error, a list that
+took over 5 s, ...).
 
 Whether reasoning `"off"` keeps the cache on llama.cpp depends on the chat template, and the
 server's `--reasoning-preserve` (or `preserve_thinking: true` in `chat-template-kwargs`) can decide
@@ -168,7 +170,8 @@ It returns nothing, and pi compacts as usual, when:
 - the model or its provider changed since the captured request, or its API is not `openai-completions`;
 - the model's `compat` sets a flag that changes the encoding (`requiresThinkingAsText`,
   `requiresAssistantAfterToolResult`, `requiresToolResultName`,
-  `requiresReasoningContentOnAssistantMessages`);
+  `requiresReasoningContentOnAssistantMessages`), or pi-ai detects one (the last, for a DeepSeek
+  provider or URL without its own `compat`);
 - the context plus `max_tokens` does not fit the window;
 - a message since the captured request cannot be encoded (an image in a tool result, structured
   reasoning details, a user image pi would not send because the model takes no images or
@@ -176,7 +179,7 @@ It returns nothing, and pi compacts as usual, when:
 - the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 or
   `"disabled"` turns it off; llama.cpp's keep-alive comments, every 30 s while it processes the
   prompt, count as data), calls a tool, hits `max_tokens`, ends without `finish_reason: "stop"`
-  (cut off, or stopped by a content filter) or comes back empty;
+  (or `"end"`, which pi-ai takes as a stop too; cut off, or stopped by a content filter) or comes back empty;
 - anything else goes wrong (an unexpected error).
 
 Each fallback says why, in the UI or on stderr in `pi -p`.

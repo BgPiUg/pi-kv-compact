@@ -52,6 +52,14 @@ describe("encodeMessages matches pi-ai's convertMessages", () => {
 		"several text blocks join without a separator": [user("x"), assistant([{ type: "text", text: "one " }, { type: "text", text: "two" }])],
 		"thinking without a signature is not sent": [user("x"), assistant([{ type: "thinking", thinking: "hidden" }, { type: "text", text: "ok" }])],
 		"multiple thinking blocks join with a newline": [user("x"), assistant([thinking("a"), thinking("b"), { type: "text", text: "ok" }])],
+		"a later block's plain signature is ignored": [
+			user("x"),
+			assistant([thinking("a"), { type: "thinking", thinking: "b", thinkingSignature: "plain-sig" }, { type: "text", text: "ok" }]),
+		],
+		"a first block's signature that is no reasoning field sends no reasoning": [
+			user("x"),
+			assistant([{ type: "thinking", thinking: "a", thinkingSignature: "plain-sig" }, thinking("b"), { type: "text", text: "ok" }]),
+		],
 		"unicode, emoji and an unpaired surrogate": [user("héllo 🙈 \uD83D end"), assistant([{ type: "text", text: "réponse 🙈 \uDC00" }])],
 		"a tool call without a result at the end is answered": [user("x"), assistant([call("c1", "bash", { command: "x" })], "toolUse")],
 		"a tool call without a result before a user message is answered": [

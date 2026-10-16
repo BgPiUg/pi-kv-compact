@@ -7,7 +7,7 @@ import { encodeMessages } from "../extensions/encode.ts";
 import { FALLBACK_ENTRY, parseThreshold, sessionStats } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
 import { streamSummary } from "../extensions/request.ts";
-import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
+import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, dropRetriedFailures: true };
 const ts = 1_792_000_000_000;
@@ -173,6 +173,15 @@ describe("hot compaction", () => {
 		assert.match(c.messages.at(-1)!, /reused 1150 of 1200 prompt tokens \(96%\)/);
 	});
 
+	it("takes finish_reason end as a stop, as pi-ai does", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const { impl } = sse([{ choices: [{ delta: { content: "## Goal\nx" }, finish_reason: "end" }] }, "[DONE]"]);
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.equal(result?.compaction?.summary?.includes("## Goal"), true, c.messages.join("\n"));
+	});
+
 	it("uses llama.cpp's timings.cache_n when usage has no cached_tokens", async () => {
 		const { handlers } = wire();
 		const c = ctx();
@@ -262,6 +271,7 @@ describe("hot compaction", () => {
 			assert.equal("chat_template_kwargs" in body, false, JSON.stringify(models));
 			assert.equal(body.reasoning_effort, "none");
 			assert.equal(result.compaction.details.hotCompact.llamaCpp, false);
+			assert.equal(result.compaction.details.hotCompact.llamaCppReason, models ? 'the model is owned_by "halogen"' : "the model list answered HTTP 404");
 		}
 		resetState();
 		const { handlers } = wire();
@@ -275,6 +285,7 @@ describe("hot compaction", () => {
 		);
 		assert.equal("chat_template_kwargs" in summaryBody(calls), false);
 		assert.equal("llamaCpp" in result.compaction.details.hotCompact, false);
+		assert.equal("llamaCppReason" in result.compaction.details.hotCompact, false);
 	});
 
 	it("recognizes llama.cpp by the model's entry, else by every entry", async () => {
@@ -293,6 +304,7 @@ describe("hot compaction", () => {
 		}) as unknown as typeof fetch;
 		resetState();
 		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, failing), false);
+		assert.deepEqual(await probeLlamaCpp("http://s/v1", "m1", {}, failing), { value: false, reason: "the model list failed (ECONNREFUSED)" });
 	});
 
 	it("remembers the answer per model, as the model's own entry decides it", async () => {
@@ -513,6 +525,19 @@ describe("falls back to pi's compaction", () => {
 			captureTurn(h, c);
 			return { ...c, model: { ...c.model, compat: { requiresThinkingAsText: true } } };
 		}));
+	it("for a DeepSeek URL, whose compat pi-ai detects without model.compat", async () => {
+		await fallsBack(/compat requiresReasoningContentOnAssistantMessages is not reproduced/, (h, c) => {
+			captureTurn(h, c);
+			return { ...c, model: { ...c.model, baseUrl: "https://api.DeepSeek.com/v1" } };
+		});
+		resetState();
+		const { handlers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const own = { ...c, model: { ...c.model, baseUrl: "https://api.deepseek.com/v1", compat: { requiresReasoningContentOnAssistantMessages: false } } };
+		const result = await hotCompact(compactEvent(), own, SETTINGS, goodStream().impl);
+		assert.ok(result?.compaction, "the model's own compat wins over the detected one");
+	});
 	it("when the summary is empty", () =>
 		fallsBack(/came back empty/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { reasoning_content: "hmm" }, finish_reason: "stop" }] }, "[DONE]"])));
 	it("on an error it did not expect", () =>

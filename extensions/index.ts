@@ -236,7 +236,7 @@ export function resetState(): void {
 	forgetRequest();
 	state.checks = { ok: 0, mismatched: 0, unencodable: 0, firstMismatch: undefined };
 	state.last = undefined;
-	llamaCppByUrl.clear();
+	llamaCppByModel.clear();
 }
 
 function isAgentPayload(payload: any): boolean {
@@ -295,8 +295,14 @@ function fallBack(ctx: any, why: string): undefined {
 	return undefined;
 }
 
-/** Answers of isLlamaCpp, per base URL and model. A connection error is not kept: it is asked again. */
-const llamaCppByUrl = new Map<string, boolean>();
+/** Answers of probeLlamaCpp, per base URL and model. A connection error is not kept: it is asked again. */
+const llamaCppByModel = new Map<string, LlamaCppAnswer>();
+
+/** Whether a server is llama.cpp, and what the answer rests on (shown in the compaction details). */
+export interface LlamaCppAnswer {
+	value: boolean;
+	reason: string;
+}
 
 /**
  * Whether the server at `base` is llama.cpp: its OpenAI model list says `owned_by: "llamacpp"`
@@ -310,30 +316,45 @@ export async function isLlamaCpp(
 	fetchImpl: typeof fetch,
 	signal?: AbortSignal,
 ): Promise<boolean> {
+	return (await probeLlamaCpp(base, modelId, headers, fetchImpl, signal)).value;
+}
+
+export async function probeLlamaCpp(
+	base: string,
+	modelId: string,
+	headers: Record<string, string>,
+	fetchImpl: typeof fetch,
+	signal?: AbortSignal,
+): Promise<LlamaCppAnswer> {
 	const key = `${base} ${modelId}`;
-	const known = llamaCppByUrl.get(key);
-	if (known !== undefined) return known;
+	const known = llamaCppByModel.get(key);
+	if (known) return known;
 	const timeout = AbortSignal.timeout(5000);
-	const answer = (value: boolean) => {
-		llamaCppByUrl.set(key, value);
-		return value;
+	const answer = (value: boolean, reason: string) => {
+		const result = { value, reason };
+		llamaCppByModel.set(key, result);
+		return result;
 	};
 	let response: Response;
 	try {
 		response = await fetchImpl(`${base}/models`, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-	} catch {
+	} catch (error) {
 		// A list that takes over 5 s would cost that much on every compaction; a refused
 		// connection is quick, and the server may be back next time.
-		return timeout.aborted && !signal?.aborted ? answer(false) : false;
+		if (timeout.aborted && !signal?.aborted) return answer(false, "the model list took over 5 s");
+		return { value: false, reason: `the model list failed (${error instanceof Error ? error.message : String(error)})` };
 	}
 	try {
-		if (!response.ok) return answer(false);
+		if (!response.ok) return answer(false, `the model list answered HTTP ${response.status}`);
 		const list = (await response.json())?.data;
-		if (!Array.isArray(list)) return answer(false);
+		if (!Array.isArray(list)) return answer(false, "the model list has no data array");
 		const entry = list.find((m: any) => m?.id === modelId);
-		return answer(entry ? entry.owned_by === "llamacpp" : list.length > 0 && list.every((m: any) => m?.owned_by === "llamacpp"));
+		if (entry) return answer(entry.owned_by === "llamacpp", `the model is owned_by ${JSON.stringify(entry.owned_by)}`);
+		const all = list.length > 0 && list.every((m: any) => m?.owned_by === "llamacpp");
+		return answer(all, all ? "every listed model is owned_by \"llamacpp\"" : "the model is not listed and not every listed model is llama.cpp's");
 	} catch {
-		return signal?.aborted ? false : answer(false); // not JSON
+		if (signal?.aborted) return { value: false, reason: "aborted" };
+		return answer(false, "the model list is not JSON");
 	}
 }
 
@@ -370,6 +391,17 @@ const UNSUPPORTED_COMPAT = [
 	"requiresReasoningContentOnAssistantMessages",
 ];
 
+/**
+ * A compat flag as pi-ai resolves it: the model's own value, else what pi-ai's detectCompat
+ * derives from the provider and URL. Of these flags it derives only one, for DeepSeek.
+ */
+function compatFlag(model: any, flag: string): boolean {
+	const own = model.compat?.[flag];
+	if (own !== undefined) return Boolean(own);
+	const deepSeek = model.provider === "deepseek" || String(model.baseUrl ?? "").toLowerCase().includes("deepseek.com");
+	return flag === "requiresReasoningContentOnAssistantMessages" && deepSeek;
+}
+
 /** Whether pi sends images to this model: it takes them and `images.blockImages` is off. */
 function imagesSent(ctx: any): boolean {
 	return Boolean(ctx?.model?.input?.includes?.("image")) && piSetting(ctx?.cwd ?? process.cwd(), ["images", "blockImages"]) !== true;
@@ -386,7 +418,8 @@ export function idleTimeoutMs(cwd: string): number {
 		value = text.toLowerCase() === "disabled" ? 0 : text.length > 0 ? Number(text) : undefined;
 	}
 	if (!(typeof value === "number" && Number.isFinite(value) && value >= 0)) return 300_000;
-	// Longer than a timer can wait (2^31 - 1 ms, about 24.8 days): no limit, as pi treats it.
+	// Longer than a timer can wait (2^31 - 1 ms, about 24.8 days): no limit. pi hands such a
+	// value to undici unchanged, and a request through its dispatcher then waits as if unlimited.
 	return value > 2_147_483_647 ? 0 : Math.floor(value);
 }
 
@@ -409,7 +442,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	if (model?.api !== "openai-completions") return fallBack(ctx, `API ${model?.api} is not openai-completions`);
 	const sessionId = sessionOf(ctx);
 	if (state.sessionId && sessionId && state.sessionId !== sessionId) return fallBack(ctx, "the captured request is another session's");
-	const compat = UNSUPPORTED_COMPAT.filter((flag) => model.compat?.[flag]);
+	const compat = UNSUPPORTED_COMPAT.filter((flag) => compatFlag(model, flag));
 	if (compat.length > 0) return fallBack(ctx, `compat ${compat.join(", ")} is not reproduced`);
 	if (payload.model !== model.id || (state.provider && state.provider !== model.provider)) {
 		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
@@ -434,7 +467,8 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	const base = (auth.baseUrl ?? model.baseUrl).replace(/\/+$/, "");
 	const url = `${base}/chat/completions`;
 	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
-	const llamaCpp = settings.reasoning === "off" && (await isLlamaCpp(base, model.id, headers, fetchImpl, event.signal));
+	const server = settings.reasoning === "off" ? await probeLlamaCpp(base, model.id, headers, fetchImpl, event.signal) : undefined;
+	const llamaCpp = server?.value ?? false;
 	const body = buildSummaryBody(payload, appended, instruction, { ...settings, llamaCpp });
 
 	let outcome;
@@ -448,7 +482,8 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit max_tokens (${settings.maxTokens})`);
 	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
 	if (!outcome.finishReason) return fallBack(ctx, "the summary stream ended without a finish_reason");
-	if (outcome.finishReason !== "stop") return fallBack(ctx, `the summary stopped with finish_reason ${outcome.finishReason}`);
+	// pi-ai's mapStopReason takes "stop" and "end" as a normal stop.
+	if (outcome.finishReason !== "stop" && outcome.finishReason !== "end") return fallBack(ctx, `the summary stopped with finish_reason ${outcome.finishReason}`);
 	const text = outcome.text.trim();
 	if (text.length === 0) return fallBack(ctx, "the summary came back empty");
 
@@ -475,7 +510,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 					completionTokens: outcome.usage?.completion_tokens,
 					ms: outcome.ms,
 					reasoning: settings.reasoning,
-					...(settings.reasoning === "off" ? { llamaCpp } : {}),
+					...(server ? { llamaCpp, llamaCppReason: server.reason } : {}),
 					dropRetriedFailures: settings.dropRetriedFailures,
 					encoderChecks: { ...state.checks },
 				},
