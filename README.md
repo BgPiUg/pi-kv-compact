@@ -108,6 +108,22 @@ Ornith 1.5 still reasoned, about half as much). The server is recognized by its 
 (`GET <baseUrl>/models` says `owned_by: "llamacpp"`), asked once per base URL; other servers do
 not get the field, since a strict one may reject it.
 
+Whether reasoning `"off"` keeps the cache on llama.cpp depends on the chat template, and the
+server's `--reasoning-preserve` (or `preserve_thinking: true` in `chat-template-kwargs`) can decide
+it. Laguna S 2.1's template drops every earlier `<think>` block from the prompt when thinking is
+off unless `preserve_thinking` is set: without the flag a 27K-token summary reused 8% of the
+prompt, with it 98.6%. Measured on llama.cpp build 10819 (2026-10-16, ms-s1-max):
+
+| Model, reasoning `off` | Context | Prompt tokens reused | Summary |
+|---|---|---|---|
+| Ornith 1.5 35B-A3B (`reasoning_effort: "none"` alone still reasons) | 27,567 | 27,568 of 27,959 (98.6%) | 526 tokens, 11 s |
+| Laguna S 2.1 Q5_K_XL, no draft, `--reasoning-preserve` | 26,592 | 26,591 of 26,976 (98.6%) | 201 tokens, 10 s |
+| Laguna S 2.1, as above, a 235K-token pi session (117K Laguna tokens) | 116,758 | 116,757 of 117,142 (99.7%) | 1,540 tokens, 98 s |
+
+Laguna's summaries were short and listed steps rather than content (the small session's
+summary did not name the product it had read about). Its DFlash draft does not load on upstream
+llama.cpp yet (`wrong number of tensors; expected 76, got 69`); Poolside's `laguna` fork does.
+
 `reasoning` has no levels: changing only the effort costs the cache on Halogen just as `off`
 does, and buys nothing over `off` where the cache survives.
 
