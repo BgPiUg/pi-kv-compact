@@ -5,8 +5,10 @@
  * `requiresToolResultName` or `requiresReasoningContentOnAssistantMessages`.
  *
  * Only the messages that follow the captured request are encoded here, so a
- * mismatch costs prompt-cache reuse, never correctness. The extension checks
- * its encoding against the next payload pi sends and reports any drift.
+ * mismatch in the text costs prompt-cache reuse only. Structure is another matter:
+ * pi-ai's transformMessages also drops failed turns and answers unanswered tool calls,
+ * and a request without those fixes can be rejected, so both are reproduced here. The
+ * extension checks its encoding against the next payload pi sends and reports any drift.
  */
 
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
@@ -20,13 +22,18 @@ export function sanitize(text: string): string {
 /** Thrown for a message this encoder does not reproduce; the caller falls back. */
 export class Unencodable extends Error {}
 
-function encodeUser(msg: any): any | undefined {
+/** What pi-ai answers for a tool call that got no result (transformMessages). */
+const NO_RESULT = "No result provided";
+
+function encodeUser(msg: any, images: boolean): any | undefined {
 	if (typeof msg.content === "string") return { role: "user", content: sanitize(msg.content) };
 	const content = msg.content
 		.filter((item: any) => item.type !== "text" || item.text.length > 0)
 		.map((item: any) => {
 			if (item.type === "text") return { type: "text", text: sanitize(item.text) };
 			if (item.type === "image") {
+				// pi swaps it for a placeholder (no image input, or images blocked); fall back.
+				if (!images) throw new Unencodable("an image for a model that does not take images");
 				return { type: "image_url", image_url: { url: `data:${item.mimeType};base64,${item.data}` } };
 			}
 			throw new Unencodable(`user content part ${item.type}`);
@@ -75,17 +82,42 @@ function encodeToolResult(msg: any): any {
 /**
  * Encode user, assistant and tool-result messages; throws Unencodable for
  * anything else (custom message types, images in tool results, structured
- * reasoning), so the caller can fall back to pi's own compaction.
+ * reasoning, user images when `images` is false), so the caller can fall back
+ * to pi's own compaction. As pi-ai's transformMessages does, a missing content is
+ * empty, a failed or aborted assistant turn is left out, and a tool call that got
+ * no result before the next assistant or user message (or the end) is answered
+ * with an error result.
  */
-export function encodeMessages(messages: any[]): any[] {
+export function encodeMessages(messages: any[], opts: { images?: boolean } = {}): any[] {
+	const images = opts.images ?? true;
 	const out: any[] = [];
-	for (const msg of messages) {
+	let pending: any[] = [];
+	const answered = new Set<string>();
+	const closePending = () => {
+		for (const call of pending) {
+			if (!answered.has(call.id)) out.push({ role: "tool", content: NO_RESULT, tool_call_id: call.id });
+		}
+		pending = [];
+		answered.clear();
+	};
+	for (const original of messages) {
+		const msg = original?.content == null ? { ...original, content: [] } : original;
 		let encoded: any;
-		if (msg.role === "user") encoded = encodeUser(msg);
-		else if (msg.role === "assistant") encoded = encodeAssistant(msg);
-		else if (msg.role === "toolResult") encoded = encodeToolResult(msg);
-		else throw new Unencodable(`message role ${msg.role}`);
+		if (msg.role === "user") {
+			closePending();
+			encoded = encodeUser(msg, images);
+		} else if (msg.role === "assistant") {
+			closePending();
+			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+			const calls = msg.content.filter((b: any) => b.type === "toolCall");
+			if (calls.length > 0) pending = calls;
+			encoded = encodeAssistant(msg);
+		} else if (msg.role === "toolResult") {
+			answered.add(msg.toolCallId);
+			encoded = encodeToolResult(msg);
+		} else throw new Unencodable(`message role ${msg.role}`);
 		if (encoded) out.push(encoded);
 	}
+	closePending();
 	return out;
 }

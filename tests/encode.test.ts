@@ -53,6 +53,26 @@ describe("encodeMessages matches pi-ai's convertMessages", () => {
 		"thinking without a signature is not sent": [user("x"), assistant([{ type: "thinking", thinking: "hidden" }, { type: "text", text: "ok" }])],
 		"multiple thinking blocks join with a newline": [user("x"), assistant([thinking("a"), thinking("b"), { type: "text", text: "ok" }])],
 		"unicode, emoji and an unpaired surrogate": [user("héllo 🙈 \uD83D end"), assistant([{ type: "text", text: "réponse 🙈 \uDC00" }])],
+		"a tool call without a result at the end is answered": [user("x"), assistant([call("c1", "bash", { command: "x" })], "toolUse")],
+		"a tool call without a result before a user message is answered": [
+			user("x"),
+			assistant([call("c1", "bash", { command: "x" }), call("c2", "ls", {})], "toolUse"),
+			toolResult("c2", "a"),
+			user("stop"),
+		],
+		"an aborted turn is left out": [
+			user("x"),
+			assistant([thinking("Half a thought"), { type: "text", text: "partial" }, call("c1", "bash", { command: "x" })], "aborted"),
+			user("again"),
+		],
+		"a failed turn is left out": [user("x"), assistant([{ type: "text", text: "partial" }], "error"), user("again"), assistant([{ type: "text", text: "ok" }])],
+		"missing content is empty": [
+			user("x"),
+			assistant([call("c1", "bash", { command: "x" })], "toolUse"),
+			{ ...toolResult("c1", "a"), content: null },
+			{ ...assistant([]), content: undefined },
+			{ ...user("y"), content: null },
+		],
 	};
 	for (const [name, messages] of Object.entries(cases)) {
 		it(name, () => {
@@ -74,6 +94,11 @@ describe("encodeMessages refuses what it does not reproduce", () => {
 	it("structured reasoning details", () => {
 		const signed = { type: "thinking", thinking: "x", thinkingSignature: JSON.stringify([{ type: "reasoning.text" }]) };
 		assert.throws(() => encodeMessages([assistant([signed, { type: "text", text: "ok" }])]), Unencodable);
+	});
+	it("a user image when the model does not take images", () => {
+		const image = user([{ type: "text", text: "see" }, { type: "image", data: "AAAA", mimeType: "image/png" }]);
+		assert.throws(() => encodeMessages([image], { images: false }), Unencodable);
+		assert.equal(encodeMessages([image])[0].content[1].type, "image_url");
 	});
 	it("an unknown role", () => {
 		assert.throws(() => encodeMessages([{ role: "bashExecution", command: "ls" }]), Unencodable);
