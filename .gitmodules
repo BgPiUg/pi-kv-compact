@@ -1,0 +1,3 @@
+[submodule "tests/mock_llm"]
+	path = tests/mock_llm
+	url = ssh://git@g17.c00l.one/dgunchev/mock_llm.git
