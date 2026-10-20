@@ -12,14 +12,20 @@ import { join } from "node:path";
 /** pi's default `compaction.reserveTokens`. */
 export const PI_DEFAULT_RESERVE = 16384;
 
+/** What pi leaves free on top of the summary's own room, so the reply itself cannot overflow. */
+export const SUMMARY_SLACK = 1024;
+
 /** customType of the session entry recorded when the hot path falls back to pi's compaction. */
 export const FALLBACK_ENTRY = "hot-compact-fallback";
 
 export const HELP = [
 	"/hot-compact [status]        state, settings and this session's compaction statistics",
-	"/hot-compact threshold       when pi compacts with the current model",
+	"/hot-compact threshold       when pi compacts with the current model, and the cap the summary gets there",
 	"/hot-compact threshold 75%   compact at 75% of the context window (saved in settings.json)",
 	"/hot-compact help            this list",
+	"",
+	"max_tokens caps the summary request; min_tokens (12,288) is the least room the window must leave",
+	"for it, below which the hot path falls back to pi's own compaction.",
 ].join("\n");
 
 export const SUBCOMMANDS = [
@@ -55,7 +61,7 @@ export function piSetting(cwd: string, path: string[]): unknown {
 	return undefined;
 }
 
-const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
+export const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
 const pct = (part: number, whole: number) => (whole > 0 ? `${Math.round((part / whole) * 1000) / 10}%` : "n/a");
 const secs = (ms: number) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s` : `${(ms / 1000).toFixed(1)} s`);
 
@@ -76,6 +82,27 @@ export interface Threshold {
 	source: string;
 	/** The context size above which pi compacts. */
 	at: number;
+	/** The model's own output cap, 0 or undefined when it names none. */
+	modelMaxTokens?: number;
+}
+
+/**
+ * The room a summary has at `tokensBefore`, and the cap that room and the settings allow:
+ * no more than `max_tokens`, no more than the model may write, and no more than what the
+ * window leaves over the context less {@link SUMMARY_SLACK}. Whether the hot path runs at all
+ * rests on `room`, not on the cap: a small `max_tokens` is a choice, no room is a wall.
+ */
+export function summaryCap(opts: {
+	window?: number;
+	tokensBefore: number;
+	maxTokens: number;
+	modelMaxTokens?: number;
+}): { room: number; cap: number } {
+	const room = (opts.window ?? Infinity) - opts.tokensBefore - SUMMARY_SLACK;
+	let cap = opts.maxTokens;
+	if (opts.modelMaxTokens && opts.modelMaxTokens > 0) cap = Math.min(cap, opts.modelMaxTokens);
+	// Floored, because a token estimate can be fractional and `max_tokens` may not be.
+	return { room, cap: Math.floor(Math.min(cap, room)) };
 }
 
 /**
@@ -102,22 +129,62 @@ export function threshold(model: any, cwd: string): Threshold {
 		reserve = ordinary.settings.reserveTokens;
 		source = `${ordinary.name} compaction.reserveTokens`;
 	}
-	return { key, window, reserve, source, at: Math.max(0, window - reserve) };
+	return { key, window, reserve, source, at: Math.max(0, window - reserve), modelMaxTokens: model?.maxTokens };
 }
 
-export function describeThreshold(t: Threshold, maxTokens: number, usage?: { tokens: number | null; percent: number | null }): string {
+/**
+ * The threshold report: where pi compacts, and what the summary is capped at there and now.
+ * The cap is the smaller of `max_tokens`, the model's own cap and the room; the hot path
+ * falls back only when the room itself is under `min_tokens`.
+ */
+export function describeThreshold(
+	t: Threshold,
+	settings: { maxTokens: number; minTokens: number },
+	usage?: { tokens: number | null; percent: number | null },
+): string {
 	const lines = [
 		`${t.key}: compacts above ${fmt(t.at)} of ${fmt(t.window)} tokens (${pct(t.at, t.window)}); reserveTokens ${fmt(t.reserve)} from ${t.source}`,
 	];
-	if (usage?.tokens != null) lines.push(`context now: ${fmt(usage.tokens)} tokens (${pct(usage.tokens, t.window)})`);
-	if (t.reserve < maxTokens + 1024 && t.window > maxTokens + 1024) {
-		const fits = Math.floor(((t.window - maxTokens - 1024) / t.window) * 100);
-		lines.push(
-			`warning: reserveTokens is below max_tokens + 1024 (${fmt(maxTokens + 1024)}): when pi compacts at this threshold the hot summary ` +
-				`has no room and pi's compaction runs instead; /hot-compact threshold ${fits}% or lower leaves room`,
-		);
+	const capAt = (tokensBefore: number) =>
+		summaryCap({ window: t.window, tokensBefore, maxTokens: settings.maxTokens, modelMaxTokens: t.modelMaxTokens });
+	if (usage?.tokens != null) {
+		const now = capAt(usage.tokens);
+		lines.push(`context now: ${fmt(usage.tokens)} tokens (${pct(usage.tokens, t.window)}); the summary gets ${fmt(now.cap)} there, with ${fmt(now.room)} of room`);
+	}
+	if (!(t.window > 0)) return lines.join("\n");
+	const trigger = capAt(t.at);
+	lines.push(
+		`at the trigger the room is ${fmt(trigger.room)} tokens, so the cap is ${fmt(trigger.cap)} ` +
+			`(max_tokens ${fmt(settings.maxTokens)}${t.modelMaxTokens ? `, model maxTokens ${fmt(t.modelMaxTokens)}` : ""}, min_tokens ${fmt(settings.minTokens)})`,
+	);
+	if (trigger.room < settings.minTokens) {
+		// The fraction of the window that still leaves `min_tokens` of room at the trigger.
+		const fits = Math.floor(((t.window - settings.minTokens - SUMMARY_SLACK) / t.window) * 100);
+		const room = `warning: only ${fmt(trigger.room)} tokens are left for the summary at this threshold, below min_tokens ${fmt(settings.minTokens)}: ` + "the hot path falls back and pi's compaction runs instead";
+		lines.push(fits >= 1 ? `${room}; /hot-compact threshold ${fits}% or lower leaves room` : `${room}, and no threshold of a ${fmt(t.window)}-token window leaves it: lower min_tokens or pick a larger window`);
 	}
 	return lines.join("\n");
+}
+
+/**
+ * What the summary gets at the current context size: the cap, the room it came from, and whether
+ * that room is enough for the hot path to run at all. Empty when there is nothing to say (no
+ * window size, no current context).
+ */
+export function describeCap(
+	settings: { maxTokens: number; minTokens: number },
+	model: any,
+	usage?: { tokens: number | null; percent: number | null },
+): string[] {
+	const window = model?.contextWindow;
+	if (!(window > 0) || usage?.tokens == null) return [];
+	const { room, cap } = summaryCap({ window, tokensBefore: usage.tokens, maxTokens: settings.maxTokens, modelMaxTokens: model?.maxTokens });
+	const lines = [
+		`summary cap now: ${fmt(cap)} tokens at ${fmt(usage.tokens)} of ${fmt(window)} tokens (room ${fmt(room)}; ` +
+			`max_tokens ${fmt(settings.maxTokens)}${model?.maxTokens ? `, model maxTokens ${fmt(model.maxTokens)}` : ""})`,
+	];
+	if (room < settings.minTokens) lines.push(`  only ${fmt(room)} of room, below min_tokens ${fmt(settings.minTokens)}: the hot path falls back here and pi's compaction runs`);
+	return lines;
 }
 
 /** A lock directory, as proper-lockfile (pi's settings writer) makes: `<file>.lock`. */
@@ -197,8 +264,19 @@ export function sessionStats(entries: any[]): string[] {
 		const cached = sum((h) => h.cachedTokens);
 		const ms = sum((h) => h.ms);
 		const before = hot.reduce((acc, e) => acc + (e.tokensBefore ?? 0), 0);
+		// The summary alone: `completionTokens` covers the reasoning too.
+		const summary = hot.reduce((acc, e) => acc + (Number(e.details.hotCompact.summaryTokens ?? e.details.hotCompact.completionTokens) || 0), 0) / hot.length;
+		const reasoned = hot.filter((e) => (e.details.hotCompact.reasoningTokens ?? 0) > 0 || (e.details.hotCompact.reasoningChars ?? 0) > 0);
+		let reasoning = "";
+		if (reasoned.length > 0) {
+			const inTokens = reasoned.filter((e) => typeof e.details.hotCompact.reasoningTokens === "number");
+			reasoning =
+				inTokens.length > 0
+					? ` + ${fmt(inTokens.reduce((acc, e) => acc + e.details.hotCompact.reasoningTokens, 0) / inTokens.length)} reasoning tokens`
+					: ` + ${fmt(reasoned.reduce((acc, e) => acc + (e.details.hotCompact.reasoningChars ?? 0), 0) / reasoned.length)} reasoning chars`;
+		}
 		lines.push(
-			`  hot: ${fmt(before / hot.length)} tokens → ${fmt(sum((h) => h.completionTokens) / hot.length)}-token summary on average; ` +
+			`  hot: ${fmt(before / hot.length)} tokens → ${fmt(summary)}-token summary${reasoning} on average; ` +
 				`reused ${fmt(cached)} of ${fmt(prompt)} prompt tokens (${pct(cached, prompt)}); ${secs(ms / hot.length)} average, ${secs(ms)} total`,
 		);
 	}

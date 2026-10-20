@@ -13,10 +13,10 @@
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDir, describeThreshold, FALLBACK_ENTRY, HELP, parseThreshold, piSetting, SUBCOMMANDS, sessionStats, setThreshold, threshold } from "./commands.ts";
+import { agentDir, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
 import { encodeMessages, Unencodable } from "./encode.ts";
 import { globMatch, type ModelSettings, PROFILES } from "./profiles.ts";
-import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary } from "./request.ts";
+import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary, type SummaryOutcome } from "./request.ts";
 
 /** Pi's own summarization requests start with this system prompt; they are not agent turns. */
 const PI_SUMMARIZER_SYSTEM = "You are a context summarization assistant";
@@ -82,12 +82,14 @@ export function summaryInstruction(hasPreviousSummary: boolean, customInstructio
 	return text;
 }
 
-type Key = "enabled" | "reasoning" | "maxTokens" | "dropRetriedFailures";
+type Key = "enabled" | "reasoning" | "maxTokens" | "minTokens" | "dropRetriedFailures";
 
 interface Settings {
 	enabled: boolean;
 	reasoning: ReasoningMode;
 	maxTokens: number;
+	/** Least room the window must leave the summary; below it the hot path falls back to pi. */
+	minTokens: number;
 	dropRetriedFailures: boolean;
 	/** Where each value comes from: "default", "profile <glob>", "settings" or "settings models[<key>]". */
 	sources: Record<Key, string>;
@@ -95,7 +97,7 @@ interface Settings {
 	profile?: { match: string; note: string };
 }
 
-const DEFAULTS = { enabled: true, reasoning: "inherit" as ReasoningMode, maxTokens: 16384, dropRetriedFailures: true };
+const DEFAULTS = { enabled: true, reasoning: "inherit" as ReasoningMode, maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true };
 
 /** The valid values of one settings layer, in the settings file's names. Invalid ones are ignored. */
 function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
@@ -104,6 +106,7 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
 	if (typeof block.enabled === "boolean") out.enabled = block.enabled;
 	if (block.reasoning === "inherit" || block.reasoning === "off") out.reasoning = block.reasoning;
 	if (Number.isInteger(block.max_tokens) && (block.max_tokens as number) > 0) out.maxTokens = block.max_tokens;
+	if (Number.isInteger(block.min_tokens) && (block.min_tokens as number) > 0) out.minTokens = block.min_tokens;
 	if (typeof block.drop_retried_failures === "boolean") out.dropRetriedFailures = block.drop_retried_failures;
 	return out;
 }
@@ -112,8 +115,8 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
  * The `pi-hot-compact` block of pi's settings.json, resolved for a model: the defaults, then
  * the first built-in profile matching `<provider>/<model id>` (profiles.ts), then the block's
  * own values, then its `models` entry for the model (the exact key, else the first matching
- * glob). Keys: enabled, reasoning ("inherit" or "off"), max_tokens, drop_retried_failures.
- * Reasoning "off" is faster but loses the cache on some servers (Halogen).
+ * glob). Keys: enabled, reasoning ("inherit" or "off"), max_tokens, min_tokens,
+ * drop_retried_failures. Reasoning "off" is faster but loses the cache on some servers (Halogen).
  */
 export function readSettings(model?: { provider?: string; id?: string }): Settings {
 	let block: any = {};
@@ -124,7 +127,7 @@ export function readSettings(model?: { provider?: string; id?: string }): Settin
 	}
 	const settings: Settings = {
 		...DEFAULTS,
-		sources: { enabled: "default", reasoning: "default", maxTokens: "default", dropRetriedFailures: "default" },
+		sources: { enabled: "default", reasoning: "default", maxTokens: "default", minTokens: "default", dropRetriedFailures: "default" },
 	};
 	const apply = (values: Partial<Record<Key, any>>, source: string) => {
 		for (const [k, v] of Object.entries(values) as [Key, any][]) {
@@ -190,6 +193,41 @@ function toUsage(outcome: any, cached: number, model: any): any {
 	};
 	cost.total = cost.input + cost.output + cost.cacheRead;
 	return { input, output, cacheRead: cached, cacheWrite: 0, totalTokens: prompt + output, cost };
+}
+
+/**
+ * Reasoning and summary counted apart. `completion_tokens` covers both, so the summary is what
+ * is left once the reasoning is subtracted — but only where the server reports the reasoning in
+ * tokens (`completion_tokens_details.reasoning_tokens`, as OpenAI and Halogen do). The rest are
+ * measured by the characters this extension counted, labelled as chars because they are not a
+ * token count. Summaries took 1.2K–5.5K tokens in the runs measured so far; the reasoning is
+ * the unknown half of `max_tokens`, which is why the two are recorded separately.
+ */
+export function splitOutput(outcome: SummaryOutcome): {
+	summaryTokens?: number;
+	reasoningTokens?: number;
+	reasoningChars: number;
+	/** How the reasoning is measured, for `state.last` and the status line. */
+	reasoningLabel: string;
+} {
+	const completion = typeof outcome.usage?.completion_tokens === "number" ? outcome.usage.completion_tokens : undefined;
+	const reported = outcome.usage?.completion_tokens_details?.reasoning_tokens;
+	const reasoningTokens = typeof reported === "number" ? reported : undefined;
+	const reasoningChars = outcome.reasoningChars ?? 0;
+	// The summary is the total less the reasoning; with no reasoning at all the whole output is it.
+	const summaryTokens =
+		completion !== undefined && reasoningTokens !== undefined
+			? Math.max(0, completion - reasoningTokens)
+			: completion !== undefined && reasoningChars === 0
+				? completion
+				: undefined;
+	const reasoningLabel =
+		reasoningTokens !== undefined
+			? `${fmt(reasoningTokens)} reasoning tokens`
+			: reasoningChars > 0
+				? `~${fmt(reasoningChars)} reasoning chars`
+				: "no reasoning";
+	return { summaryTokens, reasoningTokens, reasoningChars, reasoningLabel };
 }
 
 function notify(ctx: any, message: string, level: "info" | "warning" | "error" = "info"): void {
@@ -448,10 +486,17 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
 	}
 	const prep = event.preparation;
-	// No more than the model may write, as pi caps its own requests.
-	const maxTokens = model.maxTokens > 0 ? Math.min(settings.maxTokens, model.maxTokens) : settings.maxTokens;
-	if (prep.tokensBefore + maxTokens + 1024 > (model.contextWindow ?? Infinity)) {
-		return fallBack(ctx, "no room in the context window for the summary");
+	// The room the window leaves over the context pi is about to compact, less what pi keeps free
+	// for the reply itself. Cap the summary at it; fall back only when the room itself is under
+	// `min_tokens`, since a small `max_tokens` is a choice and no room is a wall.
+	const { room, cap: maxTokens } = summaryCap({
+		window: model.contextWindow,
+		tokensBefore: prep.tokensBefore,
+		maxTokens: settings.maxTokens,
+		modelMaxTokens: model.maxTokens,
+	});
+	if (room < settings.minTokens) {
+		return fallBack(ctx, `no room in the context window for the summary (${room} left of ${model.contextWindow}, below min_tokens ${settings.minTokens})`);
 	}
 
 	let appended: any[];
@@ -481,7 +526,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, `summary request failed (${error instanceof Error ? error.message : String(error)})`);
 	}
 	if (outcome.toolCalls) return fallBack(ctx, "the summary called a tool");
-	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit max_tokens (${maxTokens})`);
+	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit the max_tokens cap (${maxTokens})`);
 	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
 	if (!outcome.finishReason) return fallBack(ctx, "the summary stream ended without a finish_reason");
 	// pi-ai's mapStopReason takes "stop" and "end" as a normal stop.
@@ -493,8 +538,10 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	const cached = cachedTokens(outcome);
 	const prompt = outcome.usage?.prompt_tokens ?? 0;
 	const pct = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
+	const split = splitOutput(outcome);
+	const summary = split.summaryTokens !== undefined ? `${split.summaryTokens}-token summary` : `${outcome.usage?.completion_tokens ?? 0}-token output`;
 	state.last =
-		`${prep.tokensBefore} tokens → ${outcome.usage?.completion_tokens ?? "?"}-token summary; ` +
+		`${prep.tokensBefore} tokens → ${summary} + ${split.reasoningLabel}; ` +
 		`reused ${cached} of ${prompt} prompt tokens (${pct}%) in ${(outcome.ms / 1000).toFixed(1)} s`;
 	notify(ctx, state.last);
 	return {
@@ -510,6 +557,10 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 					promptTokens: prompt,
 					cachedTokens: cached,
 					completionTokens: outcome.usage?.completion_tokens,
+					summaryTokens: split.summaryTokens,
+					reasoningTokens: split.reasoningTokens,
+					reasoningChars: split.reasoningChars,
+					maxTokens,
 					ms: outcome.ms,
 					reasoning: settings.reasoning,
 					...(server ? { llamaCpp, llamaCppReason: server.reason } : {}),
@@ -539,9 +590,11 @@ function status(ctx: any): string {
 				`${s.enabled ? "enabled" : "disabled"}${from(s, "enabled")}`,
 				`reasoning ${s.reasoning}${from(s, "reasoning")}`,
 				`max_tokens ${s.maxTokens}${from(s, "maxTokens")}`,
+				`min_tokens ${s.minTokens}${from(s, "minTokens")}`,
 				`drop_retried_failures ${s.dropRetriedFailures}${from(s, "dropRetriedFailures")}`,
 			].join(", "),
 		...(s.profile ? [`profile ${s.profile.match}: ${s.profile.note}`] : []),
+		...describeCap(s, ctx.model, ctx.getContextUsage?.()),
 		`captured request: ${state.payload ? `${state.payload.model}, ${state.payload.messages.length} messages, ${state.since.length} since` : "none"}`,
 		`encoder checks: ${c.ok} matched, ${c.mismatched} differed, ${c.unencodable} skipped${c.firstMismatch ? `\nfirst difference: ${c.firstMismatch}` : ""}`,
 		`last compaction in this process: ${state.last ?? "none"}`,
@@ -554,11 +607,11 @@ function thresholdCommand(arg: string, ctx: any): string {
 	const model = ctx.model;
 	if (!model) return "no model selected";
 	const cwd = ctx.cwd ?? process.cwd();
-	if (arg === "") return describeThreshold(threshold(model, cwd), readSettings(model).maxTokens, ctx.getContextUsage?.());
+	if (arg === "") return describeThreshold(threshold(model, cwd), readSettings(model), ctx.getContextUsage?.());
 	const fraction = parseThreshold(arg);
 	if (fraction === undefined) return `not a threshold: ${arg} (use a percentage of the context window, 1–99%, e.g. 75%)`;
 	const { file, shadowed } = setThreshold(model, fraction, cwd);
-	const lines = [`saved in ${file}`, describeThreshold(threshold(model, cwd), readSettings(model).maxTokens, ctx.getContextUsage?.())];
+	const lines = [`saved in ${file}`, describeThreshold(threshold(model, cwd), readSettings(model), ctx.getContextUsage?.())];
 	if (shadowed) lines.push(`warning: ${shadowed} still decides it`);
 	lines.push("pi reads it at start: /reload applies it to this session; new pi processes use it");
 	return lines.join("\n");

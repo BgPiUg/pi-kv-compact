@@ -71,7 +71,8 @@ is not read for this block):
 |---|---|---|
 | `enabled` | `true` | `false` leaves every compaction to pi |
 | `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp it changes only the generation prefix (all reused). See below for how it is switched off |
-| `max_tokens` | `16384` | Cap for reasoning plus summary, and no more than the model's own `maxTokens`. A summary that hits it is discarded and pi's compaction runs |
+| `max_tokens` | `16384` | Cap for reasoning plus summary, and no more than the model's own `maxTokens` or the room the window leaves (see below). A summary that hits it is discarded and pi's compaction runs |
+| `min_tokens` | `12288` | The least room the window must leave the summary for the hot path to run at all; below it pi's compaction runs |
 | `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
 | `models` | | Per-model values of the settings above, keyed by `<provider>/<model id>` or a glob on it (`*`, `?`, case-insensitive) |
 
@@ -133,30 +134,64 @@ does, and buys nothing over `off` where the cache survives.
 
 `/hot-compact status` shows the values for the current model and where each one comes from.
 
+### Room for the summary
+
+Pi compacts once the context passes `contextWindow − reserveTokens`, so the summary has to be
+written in whatever the window still has over the conversation. The request is capped at that
+room rather than falling back when it is tight:
+
+```
+max_tokens = min(max_tokens, model.maxTokens, contextWindow − tokens before − 1024)
+```
+
+The 1,024 is what pi keeps free over the summary itself. A small cap is a choice and no room is
+a wall, so the fallback rests on the room alone: under `min_tokens` the hot path stands down and
+pi's own compaction runs.
+
+At pi's default reserve (16,384) the room at the trigger is at most 15,360, under the default
+`max_tokens` of 16,384 — so with the default settings a compaction there is always capped, and
+none falls back for room. The floor is what the overshoot has to stay inside: 15,360 − 12,288 =
+3,072, so a turn that crosses the trigger by more than about 3K tokens leaves less than
+`min_tokens`, and pi's compaction runs instead. Raise `min_tokens` to insist on more room, lower
+it to take a hot compaction on less.
+
+`/hot-compact status` and `/hot-compact threshold` both say what the cap will be — at the
+current context size, and at the trigger — and `threshold` warns when the room at the trigger is
+under the floor, with a percentage that would leave room.
+
+The two halves of that cap are recorded separately, because the summary is measured (1.2K–5.5K
+tokens in the runs so far) and the reasoning is not. A hot compaction's `details.hotCompact`
+carries `summaryTokens` and `reasoningTokens` where the server reports
+`usage.completion_tokens_details.reasoning_tokens`, and `reasoningChars` always — the characters
+this extension counted, which is the only reasoning figure a server that reports no token count
+gives. `state.last`, `status` and the session statistics show the two apart, labelled with which
+one they rest on.
+
 ## Commands
 
 ```
 /hot-compact [status]        state, settings and this session's compaction statistics
-/hot-compact threshold       when pi compacts with the current model
+/hot-compact threshold       when pi compacts with the current model, and the cap the summary gets there
 /hot-compact threshold 75%   compact at 75% of the context window (saved in settings.json)
 /hot-compact help            this list
 ```
 
-`status` shows the settings, the captured request, the encoder checks, and statistics read from
-the session file, so they cover earlier `pi -p` runs of the same session too: how many
-compactions were hot, by pi or by another extension; for hot ones the average size before and
-after, the share of prompt tokens the server reused, and the time; for pi's own the prompt sizes;
-and why the hot path fell back (each fallback is recorded as a `hot-compact-fallback` session
-entry, which is not sent to the model).
+`status` shows the settings, the cap the summary gets at the current context size, the captured
+request, the encoder checks, and statistics read from the session file, so they cover earlier
+`pi -p` runs of the same session too: how many compactions were hot, by pi or by another
+extension; for hot ones the average size before and after, the share of prompt tokens the server
+reused, the reasoning they took, and the time; for pi's own the prompt sizes; and why the hot
+path fell back (each fallback is recorded as a `hot-compact-fallback` session entry, which is
+not sent to the model).
 
 `threshold` resolves pi's `reserveTokens` the way pi does (a project `.pi/settings.json` over the
 global one, a model override over the ordinary setting, then pi's default 16,384) and shows the
 context size above which pi compacts. `threshold 75%` (also `75` or `0.75`) writes
 `compaction.modelOverrides["<provider>/<model>"].reserveTokens` in the global settings.json,
 keeping the rest of the file, and says if a project setting still wins. Pi reads its settings at
-start, so `/reload` applies the change to the running session; new pi processes use it. It warns
-when `reserveTokens` is below `max_tokens` + 1,024, where the summary has no room and pi's
-compaction runs instead.
+start, so `/reload` applies the change to the running session; new pi processes use it. It gives
+the cap the summary will get at the trigger, and warns when the room there is under `min_tokens`,
+where the hot path stands down and pi's compaction runs instead.
 
 ## When it falls back to pi's compaction
 
@@ -175,14 +210,16 @@ It returns nothing, and pi compacts as usual, when:
   `requiresAssistantAfterToolResult`, `requiresToolResultName`,
   `requiresReasoningContentOnAssistantMessages`), or pi-ai detects one (the last, for a DeepSeek
   provider or URL without its own `compat`);
-- the context plus `max_tokens` does not fit the window;
+- the window leaves the summary less than `min_tokens` of room over the context (at pi's default
+  reserve, a turn that crosses the trigger by more than about 3K tokens);
 - a message since the captured request cannot be encoded (an image in a tool result, structured
   reasoning details, a user image pi would not send because the model takes no images or
   `images.blockImages` is on);
 - the summary request fails, sends nothing for pi's `httpIdleTimeoutMs` (300 s unless set; 0 or
   `"disabled"` turns it off; llama.cpp's keep-alive comments, every 30 s while it processes the
-  prompt, count as data), calls a tool, hits `max_tokens`, ends without `finish_reason: "stop"`
-  (or `"end"`, which pi-ai takes as a stop too; cut off, or stopped by a content filter) or comes back empty;
+  prompt, count as data), calls a tool, hits its cap (the reason names it), ends without
+  `finish_reason: "stop"` (or `"end"`, which pi-ai takes as a stop too; cut off, or stopped by a
+  content filter) or comes back empty;
 - anything else goes wrong (an unexpected error).
 
 Each fallback says why, in the UI or on stderr in `pi -p`.

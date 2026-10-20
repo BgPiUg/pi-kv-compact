@@ -1,61 +1,172 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import piHotCompact, { hotCompact, resetState } from "../extensions/index.ts";
+import piHotCompact, { hotCompact, resetState, state } from "../extensions/index.ts";
 import { type Mock, startMock } from "./mock.ts";
 
-const SETTINGS = { enabled: true, reasoning: "inherit" as const, maxTokens: 4096, dropRetriedFailures: true };
+const SETTINGS = { enabled: true, reasoning: "inherit" as const, maxTokens: 4096, minTokens: 12288, dropRetriedFailures: true };
+
+/**
+ * One mock-backed session: the agent turn that warms the server's cache, the capture of that
+ * request, and a compaction of it. Returns the compaction result, the summary request the mock
+ * logged, and the reply the agent turn produced.
+ */
+async function compactAfterTurn(opts: {
+	handlers: Map<string, Function>;
+	ctx: any;
+	tokensBefore: number;
+	customInstructions?: string;
+	settings?: any;
+}) {
+	const payload = {
+		model: "mock-model",
+		messages: [
+			{ role: "system", content: "You are a coding agent. ".repeat(50) },
+			{ role: "user", content: "Count the lines in a.txt and tell me." },
+		],
+		stream: true,
+		stream_options: { include_usage: true },
+		max_completion_tokens: 512,
+	};
+	// The agent turn, as pi sends it: the server now holds this prompt.
+	const turn = await fetch(`${opts.ctx.model.baseUrl}/chat/completions`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(payload),
+	});
+	const text = await turn.text();
+	const reply = text
+		.split("\n")
+		.filter((l) => l.startsWith("data: {"))
+		.map((l) => JSON.parse(l.slice(6)))
+		.map((c: any) => c.choices?.[0]?.delta?.content ?? "")
+		.join("");
+	assert.ok(reply.length > 0, "the agent turn answered");
+
+	opts.handlers.get("before_provider_request")!({ payload }, opts.ctx);
+	opts.handlers.get("message_end")!(
+		{ message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop", timestamp: 1 } },
+		opts.ctx,
+	);
+	const event = {
+		reason: "threshold",
+		preparation: {
+			tokensBefore: opts.tokensBefore,
+			firstKeptEntryId: "e1",
+			fileOps: { read: new Set<string>(), edited: new Set<string>(), written: new Set<string>() },
+		},
+		branchEntries: [],
+		customInstructions: opts.customInstructions,
+		signal: new AbortController().signal,
+	};
+	const result = await hotCompact(event, opts.ctx, opts.settings ?? SETTINGS);
+	const logged = (await mockRequests()).filter((r: any) => r.path === "/v1/chat/completions");
+	return { result, summaryRequest: logged.at(-1), turnRequests: logged.length };
+}
+
+let mock: Mock;
+const mockRequests = () => mock.requests();
 
 describe("against mock_llm", () => {
-	let mock: Mock;
 	before(async () => {
 		mock = await startMock();
 	});
 	after(async () => {
 		await mock?.stop();
 	});
-	beforeEach(() => resetState());
+	beforeEach(async () => {
+		resetState();
+		await mock.clear(); // each test sees only the requests it made
+	});
 
-	it("the summary request extends the prefix the server cached on the agent turn", async () => {
+	const wire = (model: any) => {
 		const handlers = new Map<string, Function>();
 		piHotCompact({ on: (name: string, fn: Function) => handlers.set(name, fn) });
+		const messages: string[] = [];
 		const c: any = {
-			hasUI: false,
-			model: { api: "openai-completions", id: "mock-model", provider: "mock", baseUrl: `${mock.url}/v1`, contextWindow: 100_000 },
+			messages,
+			hasUI: true,
+			ui: { notify: (m: string) => messages.push(m) },
+			model: { api: "openai-completions", id: "mock-model", provider: "mock", baseUrl: `${mock.url}/v1`, ...model },
 			modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: {} }) },
 		};
-		const payload = {
-			model: "mock-model",
-			messages: [
-				{ role: "system", content: "You are a coding agent. ".repeat(50) },
-				{ role: "user", content: "Count the lines in a.txt and tell me." },
-			],
-			stream: true,
-			stream_options: { include_usage: true },
-			max_completion_tokens: 512,
-		};
-		// The agent turn, as pi sends it: the server now holds this prompt.
-		const turn = await fetch(`${mock.url}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
-		const text = await turn.text();
-		const reply = text.split("\n").filter((l) => l.startsWith("data: {")).map((l) => JSON.parse(l.slice(6))).map((c: any) => c.choices?.[0]?.delta?.content ?? "").join("");
-		assert.ok(reply.length > 0);
+		return { handlers, c, messages };
+	};
 
-		handlers.get("before_provider_request")!({ payload }, c);
-		handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop", timestamp: 1 } }, c);
-		const event = {
-			reason: "threshold",
-			preparation: { tokensBefore: 1000, firstKeptEntryId: "e1", fileOps: { read: new Set<string>(), edited: new Set<string>(), written: new Set<string>() } },
-			branchEntries: [],
-			signal: new AbortController().signal,
-		};
-		const result = await hotCompact(event, c, SETTINGS);
+	it("the summary request extends the prefix the server cached on the agent turn", async () => {
+		const { handlers, c } = wire({ contextWindow: 100_000 });
+		const { result, summaryRequest, turnRequests } = await compactAfterTurn({ handlers, ctx: c, tokensBefore: 1000 });
 		assert.ok(result?.compaction, "a hot compaction, not a fallback");
 		const hc = result.compaction.details.hotCompact;
-		const logged = (await mock.requests()).filter((r: any) => r.path === "/v1/chat/completions");
-		assert.equal(logged.length, 2, "the agent turn and the summary");
-		const turnPrompt = logged[0].usage.prompt_tokens;
+		assert.equal(turnRequests, 2, "the agent turn and the summary");
+		const turnPrompt = (await mockRequests()).filter((r: any) => r.path === "/v1/chat/completions")[0].usage.prompt_tokens;
 		// The whole turn prompt is reused (the mock's llama slot also keeps the reply, which the
 		// summary request re-sends as the next message, so reuse may run past the prompt).
 		assert.ok(hc.cachedTokens >= turnPrompt, `${hc.cachedTokens} reused, the turn's prompt was ${turnPrompt}`);
 		assert.ok(hc.promptTokens > hc.cachedTokens);
+	});
+
+	it("at pi's default reserve a 1M window gives a capped, still-hot compaction", async () => {
+		// opencode-go/deepseek-v4.1-flash's shape: a 1M window, 384,000 maxTokens, and pi's
+		// default reserveTokens of 16,384, which is where pi compacts. The room there is
+		// 1,000,000 − 983,616 − 1,024 = 15,360: under max_tokens, over the 12,288 floor.
+		const { handlers, c } = wire({ contextWindow: 1_000_000, maxTokens: 384_000 });
+		const { result, summaryRequest } = await compactAfterTurn({
+			handlers,
+			ctx: c,
+			tokensBefore: 1_000_000 - 16_384,
+			settings: { ...SETTINGS, maxTokens: 16_384 },
+		});
+		assert.ok(result?.compaction, `the summary is hot at pi's default reserve: ${c.messages.join("\n")}`);
+		assert.equal(summaryRequest.body.max_completion_tokens, 15_360, "the request carries the capped max_tokens");
+		assert.equal(result.compaction.details.hotCompact.maxTokens, 15_360);
+		assert.equal(result.compaction.details.hotCompact.reasoning, "inherit");
+	});
+
+	it("a window with less room than min_tokens falls back, and sends nothing", async () => {
+		const { handlers, c } = wire({ contextWindow: 1_000_000, maxTokens: 384_000 });
+		// 1,000,000 − 989,000 − 1,024 = 9,976 of room, under the 12,288 floor.
+		const { result, turnRequests } = await compactAfterTurn({
+			handlers,
+			ctx: c,
+			tokensBefore: 989_000,
+			settings: { ...SETTINGS, maxTokens: 16_384 },
+		});
+		assert.equal(result, undefined, "no compaction: pi's own runs");
+		assert.equal(turnRequests, 1, "only the agent turn reached the server");
+		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9976 left of 1000000, below min_tokens 12288\)/);
+	});
+
+	it("counts the reasoning apart when the server streams it", async () => {
+		// The mock's `reasoning` scenario streams `reasoning_content` deltas, which is what a
+		// reasoning model does; the tag rides in the summary instruction's "Additional focus".
+		const { handlers, c } = wire({ contextWindow: 100_000 });
+		const { result, summaryRequest } = await compactAfterTurn({
+			handlers,
+			ctx: c,
+			tokensBefore: 1000,
+			customInstructions: "[mock:reasoning]",
+		});
+		assert.ok(result?.compaction, "the reasoning reply is still a usable summary");
+		assert.equal(summaryRequest.scenario, "reasoning", "the mock ran the reasoning scenario");
+		const hc = result.compaction.details.hotCompact;
+		assert.ok(hc.reasoningChars > 0, `reasoning characters were counted: ${hc.reasoningChars}`);
+		assert.equal(hc.reasoningTokens, undefined, "the mock reports no reasoning token count");
+		assert.equal(hc.summaryTokens, undefined, "so the summary cannot be split out of the total");
+		assert.ok(hc.completionTokens > 0);
+		assert.match(state.last!, /~[\d,]+ reasoning chars/, state.last);
+	});
+
+	it("records the cap it sent, so a summary that hit it says which cap", async () => {
+		// The mock answers with `finish_reason: length` for its length scenario.
+		const { handlers, c } = wire({ contextWindow: 1_000_000, maxTokens: 384_000 });
+		const { result } = await compactAfterTurn({
+			handlers,
+			ctx: c,
+			tokensBefore: 1_000_000 - 16_384,
+			customInstructions: "[mock:length]",
+			settings: { ...SETTINGS, maxTokens: 16_384 },
+		});
+		assert.equal(result, undefined);
+		assert.match(c.messages.at(-1)!, /the summary hit the max_tokens cap \(15360\)/);
 	});
 });

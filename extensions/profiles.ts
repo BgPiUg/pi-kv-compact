@@ -7,7 +7,10 @@
 export interface ModelSettings {
 	enabled?: boolean;
 	reasoning?: "inherit" | "off";
+	/** Cap for reasoning plus summary, as `max_tokens` in the settings block. */
 	max_tokens?: number;
+	/** Least room the summary needs to be worth sending hot, as `min_tokens` in the settings block. */
+	min_tokens?: number;
 	drop_retried_failures?: boolean;
 }
 

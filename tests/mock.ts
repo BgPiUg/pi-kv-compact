@@ -19,6 +19,8 @@ export interface Mock {
 	url: string;
 	/** The request log (`/__mock/requests`): bodies, headers, scenario and cache figures. */
 	requests(): Promise<any[]>;
+	/** Drop the log, so a test sees only the requests it made. */
+	clear(): Promise<void>;
 	stop(): Promise<void>;
 }
 
@@ -64,6 +66,9 @@ export async function startMock(args: string[] = []): Promise<Mock> {
 				await exited;
 			}
 			rmSync(logDir, { recursive: true, force: true });
+		},
+		clear: async () => {
+			await fetch(`${url}/__mock/requests/clear`, { method: "POST" });
 		},
 	};
 }
