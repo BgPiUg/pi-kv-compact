@@ -19,7 +19,7 @@ Keep the openai-completions code path untouched in behaviour; share only what is
 - Run-time encoding check against the next payload pi sends, as for the other API.
 - Tests: encoder vs pi-ai's Anthropic `convertMessages` (thinking with signatures, redacted,
   tool use and results, images left out as now); the SSE parser on mock_llm's anthropic streams and on its recorded opencode samples
-  (`tests/mock_llm/tests/fixtures/anthropic/`); every fallback reason; an end-to-end
+  (`tests/mock_llm/tests/fixtures/opencode/haiku/`); every fallback reason; an end-to-end
   `hotCompact` against mock_llm `--engine anthropic`, with the reuse from
   `cache_read_input_tokens`.
 - README: supported APIs table, the 5-minute cache note, and the verification recipe.
