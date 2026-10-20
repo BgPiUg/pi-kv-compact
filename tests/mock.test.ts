@@ -133,7 +133,7 @@ describe("against mock_llm", () => {
 		});
 		assert.equal(result, undefined, "no compaction: pi's own runs");
 		assert.equal(turnRequests, 1, "only the agent turn reached the server");
-		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9976 left of 1000000, below min_tokens 12288\)/);
+		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9,976 left of 1,000,000, below min_tokens 12,288\)/);
 	});
 
 	it("counts the reasoning apart when the server streams it", async () => {
@@ -167,6 +167,6 @@ describe("against mock_llm", () => {
 			settings: { ...SETTINGS, maxTokens: 16_384 },
 		});
 		assert.equal(result, undefined);
-		assert.match(c.messages.at(-1)!, /the summary hit the max_tokens cap \(15360\)/);
+		assert.match(c.messages.at(-1)!, /the summary hit the max_tokens cap \(15,360\)/);
 	});
 });

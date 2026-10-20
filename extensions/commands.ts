@@ -25,7 +25,7 @@ export const HELP = [
 	"/hot-compact help            this list",
 	"",
 	"max_tokens caps the summary request; min_tokens (12,288) is the least room the window must leave",
-	"for it, below which the hot path falls back to pi's own compaction.",
+	"for it, below which the hot path falls back to pi's own compaction. min_tokens 0 drops the floor.",
 ].join("\n");
 
 export const SUBCOMMANDS = [
@@ -264,19 +264,23 @@ export function sessionStats(entries: any[]): string[] {
 		const cached = sum((h) => h.cachedTokens);
 		const ms = sum((h) => h.ms);
 		const before = hot.reduce((acc, e) => acc + (e.tokensBefore ?? 0), 0);
-		// The summary alone: `completionTokens` covers the reasoning too.
-		const summary = hot.reduce((acc, e) => acc + (Number(e.details.hotCompact.summaryTokens ?? e.details.hotCompact.completionTokens) || 0), 0) / hot.length;
+		// The summary alone. `completionTokens` covers the reasoning too, so an entry whose split
+		// is unknown (it reasoned, but reported no reasoning tokens) is counted as output, not as
+		// a summary — the same distinction `state.last` draws per compaction.
+		const split = hot.filter((e) => typeof e.details.hotCompact.summaryTokens === "number");
+		const unsplit = hot.filter((e) => typeof e.details.hotCompact.summaryTokens !== "number" && ((e.details.hotCompact.reasoningTokens ?? 0) > 0 || (e.details.hotCompact.reasoningChars ?? 0) > 0));
+		const avg = (list: any[], k: string) => list.reduce((acc, e) => acc + (Number(e.details.hotCompact[k]) || 0), 0) / list.length;
+		const summary = split.length > 0 ? avg(split, "summaryTokens") : avg(hot, "completionTokens");
+		const word = split.length === 0 && unsplit.length > 0 ? "output" : "summary";
+		const caveat = split.length > 0 && split.length < hot.length ? ` (the split is known for ${split.length} of ${hot.length})` : "";
 		const reasoned = hot.filter((e) => (e.details.hotCompact.reasoningTokens ?? 0) > 0 || (e.details.hotCompact.reasoningChars ?? 0) > 0);
 		let reasoning = "";
 		if (reasoned.length > 0) {
 			const inTokens = reasoned.filter((e) => typeof e.details.hotCompact.reasoningTokens === "number");
-			reasoning =
-				inTokens.length > 0
-					? ` + ${fmt(inTokens.reduce((acc, e) => acc + e.details.hotCompact.reasoningTokens, 0) / inTokens.length)} reasoning tokens`
-					: ` + ${fmt(reasoned.reduce((acc, e) => acc + (e.details.hotCompact.reasoningChars ?? 0), 0) / reasoned.length)} reasoning chars`;
+			reasoning = inTokens.length > 0 ? ` + ${fmt(avg(inTokens, "reasoningTokens"))} reasoning tokens` : ` + ${fmt(avg(reasoned, "reasoningChars"))} reasoning chars`;
 		}
 		lines.push(
-			`  hot: ${fmt(before / hot.length)} tokens → ${fmt(summary)}-token summary${reasoning} on average; ` +
+			`  hot: ${fmt(before / hot.length)} tokens → ${fmt(summary)}-token ${word}${reasoning} on average${caveat}; ` +
 				`reused ${fmt(cached)} of ${fmt(prompt)} prompt tokens (${pct(cached, prompt)}); ${secs(ms / hot.length)} average, ${secs(ms)} total`,
 		);
 	}

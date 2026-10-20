@@ -72,7 +72,7 @@ is not read for this block):
 | `enabled` | `true` | `false` leaves every compaction to pi |
 | `reasoning` | `"inherit"` | `"off"` disables reasoning for the summary request. Faster, but it can cost the cache: on Halogen it changes the prompt from token 32 on (nothing reused); on llama.cpp it changes only the generation prefix (all reused). See below for how it is switched off |
 | `max_tokens` | `16384` | Cap for reasoning plus summary, and no more than the model's own `maxTokens` or the room the window leaves (see below). A summary that hits it is discarded and pi's compaction runs |
-| `min_tokens` | `12288` | The least room the window must leave the summary for the hot path to run at all; below it pi's compaction runs |
+| `min_tokens` | `12288` | The least room the window must leave the summary for the hot path to run at all; below it pi's compaction runs. A whole number, or `0` for no floor |
 | `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
 | `models` | | Per-model values of the settings above, keyed by `<provider>/<model id>` or a glob on it (`*`, `?`, case-insensitive) |
 
@@ -149,11 +149,12 @@ a wall, so the fallback rests on the room alone: under `min_tokens` the hot path
 pi's own compaction runs.
 
 At pi's default reserve (16,384) the room at the trigger is at most 15,360, under the default
-`max_tokens` of 16,384 — so with the default settings a compaction there is always capped, and
-none falls back for room. The floor is what the overshoot has to stay inside: 15,360 − 12,288 =
-3,072, so a turn that crosses the trigger by more than about 3K tokens leaves less than
-`min_tokens`, and pi's compaction runs instead. Raise `min_tokens` to insist on more room, lower
-it to take a hot compaction on less.
+`max_tokens` of 16,384, so a compaction there is always capped — and one that lands exactly on
+the trigger never falls back for room. Only the overshoot can. The floor is what it has to stay
+inside: 15,360 − 12,288 = 3,072, so a turn that crosses the trigger by more than about 3K
+tokens leaves less than `min_tokens` and pi's compaction runs instead. Raise `min_tokens` to
+insist on more room, lower it to take a hot compaction on less, or set it to `0` to drop the
+floor and send the summary with whatever room the window leaves.
 
 `/hot-compact status` and `/hot-compact threshold` both say what the cap will be — at the
 current context size, and at the trigger — and `threshold` warns when the room at the trigger is

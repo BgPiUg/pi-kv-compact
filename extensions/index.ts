@@ -106,7 +106,7 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
 	if (typeof block.enabled === "boolean") out.enabled = block.enabled;
 	if (block.reasoning === "inherit" || block.reasoning === "off") out.reasoning = block.reasoning;
 	if (Number.isInteger(block.max_tokens) && (block.max_tokens as number) > 0) out.maxTokens = block.max_tokens;
-	if (Number.isInteger(block.min_tokens) && (block.min_tokens as number) > 0) out.minTokens = block.min_tokens;
+	if (Number.isInteger(block.min_tokens) && (block.min_tokens as number) >= 0) out.minTokens = block.min_tokens;
 	if (typeof block.drop_retried_failures === "boolean") out.dropRetriedFailures = block.drop_retried_failures;
 	return out;
 }
@@ -198,10 +198,11 @@ function toUsage(outcome: any, cached: number, model: any): any {
 /**
  * Reasoning and summary counted apart. `completion_tokens` covers both, so the summary is what
  * is left once the reasoning is subtracted — but only where the server reports the reasoning in
- * tokens (`completion_tokens_details.reasoning_tokens`, as OpenAI and Halogen do). The rest are
- * measured by the characters this extension counted, labelled as chars because they are not a
- * token count. Summaries took 1.2K–5.5K tokens in the runs measured so far; the reasoning is
- * the unknown half of `max_tokens`, which is why the two are recorded separately.
+ * tokens, which pi-ai reads the same way (`parseChunkUsage` in pi-ai's openai-completions.js).
+ * Where it does not, the reasoning is measured by the characters this extension counted,
+ * labelled as chars because they are not a token count. Summaries took 1.2K–5.5K tokens in the
+ * runs measured so far; the reasoning is the unknown half of `max_tokens`, which is why the two
+ * are recorded separately.
  */
 export function splitOutput(outcome: SummaryOutcome): {
 	summaryTokens?: number;
@@ -496,7 +497,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		modelMaxTokens: model.maxTokens,
 	});
 	if (room < settings.minTokens) {
-		return fallBack(ctx, `no room in the context window for the summary (${room} left of ${model.contextWindow}, below min_tokens ${settings.minTokens})`);
+		return fallBack(ctx, `no room in the context window for the summary (${fmt(room)} left of ${fmt(model.contextWindow)}, below min_tokens ${fmt(settings.minTokens)})`);
 	}
 
 	let appended: any[];
@@ -526,7 +527,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, `summary request failed (${error instanceof Error ? error.message : String(error)})`);
 	}
 	if (outcome.toolCalls) return fallBack(ctx, "the summary called a tool");
-	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit the max_tokens cap (${maxTokens})`);
+	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit the max_tokens cap (${fmt(maxTokens)})`);
 	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
 	if (!outcome.finishReason) return fallBack(ctx, "the summary stream ended without a finish_reason");
 	// pi-ai's mapStopReason takes "stop" and "end" as a normal stop.

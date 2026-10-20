@@ -505,7 +505,7 @@ describe("falls back to pi's compaction", () => {
 		const result = await hotCompact(compactEvent({ preparation: { tokensBefore: 989_000 } }), c, SETTINGS, impl);
 		assert.equal(result, undefined);
 		assert.equal(calls.length, 0, "no summary request was sent");
-		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9,?976 left of 1,?000,?000, below min_tokens 12,?288\)/);
+		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9,976 left of 1,000,000, below min_tokens 12,288\)/);
 		assert.match(entries[0].data.reason, /below min_tokens 12288|below min_tokens 12,288/);
 	});
 	it("a lower min_tokens makes the same room hot again", async () => {
@@ -568,7 +568,7 @@ describe("falls back to pi's compaction", () => {
 		fallsBack(/called a tool/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { tool_calls: [{ index: 0, id: "t" }] }, finish_reason: "tool_calls" }] }, "[DONE]"])));
 	it("when the summary hits the cap, which the reason names", () =>
 		fallsBack(
-			/hit the max_tokens cap \(15360\)/,
+			/hit the max_tokens cap \(15,360\)/,
 			(h, c) => (captureTurn(h, c), { ...c, model: { ...c.model, contextWindow: 1_000_000, maxTokens: 384_000 } }),
 			compactEvent({ preparation: { tokensBefore: 983_616 } }),
 			sse([{ choices: [{ delta: { content: "## Goal" }, finish_reason: "length" }] }, "[DONE]"]),
@@ -713,10 +713,12 @@ describe("reasoning and summary counted apart", () => {
 	const REASONING_TEXT = "Weighing the session against the format required.";
 
 	/**
-	 * A recorded stream that carries `completion_tokens_details.reasoning_tokens`. mock_llm cannot
-	 * produce it: its README says the Halogen reasoning accounting is deliberately not emitted,
-	 * because the mock has no reasoning-close event to timestamp. The frames are the OpenAI shape
-	 * a real server sends, captured by hand.
+	 * A recorded stream that carries `completion_tokens_details.reasoning_tokens`, which mock_llm
+	 * never emits: `grep -rn "completion_tokens_details" tests/mock_llm/mock_llm/*.py` has no
+	 * hits, and `tests/mock_llm/mock_llm/README.md` ("What the halogen `timings` and `usage` do
+	 * not carry") says the reasoning accounting is left out on purpose, the mock having no
+	 * reasoning-close event to timestamp or attribute. The frames below are the OpenAI shape a
+	 * real server sends, written out by hand for the case the mock cannot produce.
 	 */
 	const reasoningDetailStream = () =>
 		sse([
@@ -776,9 +778,15 @@ describe("reasoning and summary counted apart", () => {
 			sessionStats(entries).join("\n"),
 			/hot: 150,000 tokens → 4,000-token summary \+ 2,000 reasoning tokens on average; reused 298,000 of 300,000 prompt tokens \(99\.3%\)/,
 		);
-		// An entry that only counted characters still shows them, labelled.
+		// An entry whose reasoning is only counted in characters is output, not a known summary.
 		const charsOnly = [{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 900, reasoningChars: 600, ms: 1000 } } }];
-		assert.match(sessionStats(charsOnly).join("\n"), /→ 900-token summary \+ 600 reasoning chars on average/);
+		assert.match(sessionStats(charsOnly).join("\n"), /→ 900-token output \+ 600 reasoning chars on average/);
+		// Mixed: the summary average covers the entries that have a split, and says how many do.
+		const mixed = [
+			{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 1000, summaryTokens: 400, reasoningTokens: 600, ms: 1000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 2000, reasoningChars: 1500, ms: 1000 } } },
+		];
+		assert.match(sessionStats(mixed).join("\n"), /→ 400-token summary \+ 600 reasoning tokens on average \(the split is known for 1 of 2\)/);
 		// No reasoning anywhere: the line reads as it used to.
 		assert.doesNotMatch(sessionStats([{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 900, ms: 1000 } } }]).join("\n"), /reasoning/);
 	});
@@ -845,10 +853,40 @@ describe("settings", () => {
 		assert.deepEqual(values(readSettings()), { enabled: false, reasoning: "off", maxTokens: 4096, minTokens: 8192, dropRetriedFailures: false });
 		assert.equal(readSettings().sources.maxTokens, "settings");
 		assert.equal(readSettings().sources.minTokens, "settings");
-		write({ reasoning: "loud", max_tokens: -3, min_tokens: 0, enabled: "no", drop_retried_failures: 0 });
+		write({ reasoning: "loud", max_tokens: -3, min_tokens: -1, enabled: "no", drop_retried_failures: 0 });
 		assert.deepEqual(values(readSettings()), { enabled: true, reasoning: "inherit", maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true });
 		write({ min_tokens: 1.5 });
 		assert.equal(readSettings().minTokens, 12288, "min_tokens must be a whole number");
+		// 0 is a value, not a bad one: it drops the floor (see "min_tokens 0 leaves no floor").
+		write({ min_tokens: 0 });
+		assert.equal(readSettings().minTokens, 0, "0 means no floor, and reads back as 0");
+		assert.equal(readSettings().sources.minTokens, "settings");
+	});
+	it("min_tokens 0 leaves no floor: any room at all is enough", async () => {
+		// 1,000,000 − 999,500 − 1,024 = −524 of room: nothing fits, floor or no floor.
+		const { handlers } = wire();
+		const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
+		captureTurn(handlers, c);
+		const { impl, calls } = goodStream();
+		const result = await hotCompact(compactEvent({ preparation: { tokensBefore: 999_500 } }), c, { ...SETTINGS, minTokens: 0 }, impl);
+		assert.equal(result, undefined, "no room is no room");
+		assert.equal(calls.length, 0);
+		assert.match(c.messages.at(-1)!, /below min_tokens 0\)/);
+		// A sliver of room (976 tokens) is enough with the floor dropped, where the default refuses.
+		resetState();
+		const { handlers: h2 } = wire();
+		const c2 = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
+		captureTurn(h2, c2);
+		const { impl: i2, calls: calls2 } = goodStream();
+		const ok = await hotCompact(compactEvent({ preparation: { tokensBefore: 998_000 } }), c2, { ...SETTINGS, minTokens: 0 }, i2);
+		assert.ok(ok?.compaction, c2.messages.join("\n"));
+		assert.equal(summaryBody(calls2).max_completion_tokens, 976, "the cap is the room, small as it is");
+		resetState();
+		const { handlers: h3 } = wire();
+		const c3 = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
+		captureTurn(h3, c3);
+		const same = await hotCompact(compactEvent({ preparation: { tokensBefore: 998_000 } }), c3, SETTINGS, goodStream().impl);
+		assert.equal(same, undefined, "and the default 12,288 floor refuses the same room");
 	});
 	it("matches globs on provider/model", () => {
 		assert.ok(globMatch("*/m?", "p/m1"));
@@ -979,6 +1017,9 @@ describe("/hot-compact", () => {
 		for (const args of ["help", "bogus"]) {
 			const out = await run(args);
 			for (const option of ["[status]", "threshold", "threshold 75%", "help"]) assert.ok(out.includes(`/hot-compact ${option}`), option);
+			// The settings the command documents, with the floor's default and how to drop it.
+			assert.match(out, /max_tokens caps the summary request; min_tokens \(12,288\) is the least room the window must leave/);
+			assert.match(out, /below which the hot path falls back to pi's own compaction\. min_tokens 0 drops the floor\./);
 		}
 		assert.match(await run("bogus"), /^unknown option: bogus/);
 	});
@@ -992,7 +1033,18 @@ describe("/hot-compact", () => {
 
 	it("threshold shows pi's default, the global setting and a model override, as pi resolves them", async () => {
 		assert.match(await run("threshold"), /p1\/m1: compacts above 83,616 of 100,000 tokens \(83\.6%\); reserveTokens 16,384 from pi's default/);
-		assert.match(await run("threshold"), /context now: 40,000 tokens \(40%\)/);
+		// The cap at the current context size, not just the context size itself.
+		assert.match(await run("threshold"), /context now: 40,000 tokens \(40%\); the summary gets 16,384 there, with 58,976 of room/);
+		// A window that leaves less than max_tokens: the room is what the line reports.
+		assert.match(
+			await run("threshold", { model: { ...ctx().model, contextWindow: 55_000 } }),
+			/context now: 40,000 tokens \(72\.7%\); the summary gets 13,976 there, with 13,976 of room/,
+		);
+		// The model's own cap, when that is the smallest of the three.
+		assert.match(
+			await run("threshold", { model: { ...ctx().model, maxTokens: 4096 } }),
+			/context now: 40,000 tokens \(40%\); the summary gets 4,096 there, with 58,976 of room/,
+		);
 		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 30_000 } }));
 		assert.match(await run("threshold"), /above 70,000 .* from global compaction\.reserveTokens/);
 		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 30_000, modelOverrides: { "p1/m1": { reserveTokens: 25_000 } } } }));
