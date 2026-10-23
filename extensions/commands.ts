@@ -25,7 +25,8 @@ export const HELP = [
 	"/hot-compact help            this list",
 	"",
 	"max_tokens caps the summary request; min_tokens (12,288) is the least room the window must leave",
-	"for it, below which the hot path falls back to pi's own compaction. min_tokens 0 drops the floor.",
+	"for it, below which the hot path falls back to pi's own compaction. min_tokens 0 drops the floor;",
+	"a window that leaves the summary no room at all falls back either way, since no server takes a cap of 0.",
 ].join("\n");
 
 export const SUBCOMMANDS = [
@@ -64,6 +65,13 @@ export function piSetting(cwd: string, path: string[]): unknown {
 export const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
 const pct = (part: number, whole: number) => (whole > 0 ? `${Math.round((part / whole) * 1000) / 10}%` : "n/a");
 const secs = (ms: number) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s` : `${(ms / 1000).toFixed(1)} s`);
+
+/**
+ * A cap as it is displayed. `summaryCap` follows the room off a token estimate that can pass the
+ * window, and a negative cap is never sent (the hot path falls back on it), so the reports floor it
+ * at zero while the room beside it keeps its sign: "0 there, with -524 of room" says both.
+ */
+const shownCap = (cap: number) => Math.max(0, cap);
 
 /** "75%", "75" or "0.75" as a fraction of the window; undefined unless 1–99%. */
 export function parseThreshold(text: string): number | undefined {
@@ -149,19 +157,21 @@ export function describeThreshold(
 		summaryCap({ window: t.window, tokensBefore, maxTokens: settings.maxTokens, modelMaxTokens: t.modelMaxTokens });
 	if (usage?.tokens != null) {
 		const now = capAt(usage.tokens);
-		lines.push(`context now: ${fmt(usage.tokens)} tokens (${pct(usage.tokens, t.window)}); the summary gets ${fmt(now.cap)} there, with ${fmt(now.room)} of room`);
+		lines.push(`context now: ${fmt(usage.tokens)} tokens (${pct(usage.tokens, t.window)}); the summary gets ${fmt(shownCap(now.cap))} there, with ${fmt(now.room)} of room`);
 	}
 	if (!(t.window > 0)) return lines.join("\n");
 	const trigger = capAt(t.at);
 	lines.push(
-		`at the trigger the room is ${fmt(trigger.room)} tokens, so the cap is ${fmt(trigger.cap)} ` +
+		`at the trigger the room is ${fmt(trigger.room)} tokens, so the cap is ${fmt(shownCap(trigger.cap))} ` +
 			`(max_tokens ${fmt(settings.maxTokens)}${t.modelMaxTokens ? `, model maxTokens ${fmt(t.modelMaxTokens)}` : ""}, min_tokens ${fmt(settings.minTokens)})`,
 	);
 	if (trigger.room < settings.minTokens) {
 		// The fraction of the window that still leaves `min_tokens` of room at the trigger.
 		const fits = Math.floor(((t.window - settings.minTokens - SUMMARY_SLACK) / t.window) * 100);
 		const room = `warning: only ${fmt(trigger.room)} tokens are left for the summary at this threshold, below min_tokens ${fmt(settings.minTokens)}: ` + "the hot path falls back and pi's compaction runs instead";
-		lines.push(fits >= 1 ? `${room}; /hot-compact threshold ${fits}% or lower leaves room` : `${room}, and no threshold of a ${fmt(t.window)}-token window leaves it: lower min_tokens or pick a larger window`);
+		// With the floor already at 0 there is nothing left to lower, so the advice is only the window.
+		const advice = settings.minTokens > 0 ? "lower min_tokens or pick a larger window" : "pick a larger window";
+		lines.push(fits >= 1 ? `${room}; /hot-compact threshold ${fits}% or lower leaves room` : `${room}, and no threshold of a ${fmt(t.window)}-token window leaves it: ${advice}`);
 	}
 	return lines.join("\n");
 }
@@ -180,7 +190,7 @@ export function describeCap(
 	if (!(window > 0) || usage?.tokens == null) return [];
 	const { room, cap } = summaryCap({ window, tokensBefore: usage.tokens, maxTokens: settings.maxTokens, modelMaxTokens: model?.maxTokens });
 	const lines = [
-		`summary cap now: ${fmt(cap)} tokens at ${fmt(usage.tokens)} of ${fmt(window)} tokens (room ${fmt(room)}; ` +
+		`summary cap now: ${fmt(shownCap(cap))} tokens at ${fmt(usage.tokens)} of ${fmt(window)} tokens (room ${fmt(room)}; ` +
 			`max_tokens ${fmt(settings.maxTokens)}${model?.maxTokens ? `, model maxTokens ${fmt(model.maxTokens)}` : ""})`,
 	];
 	if (room < settings.minTokens) lines.push(`  only ${fmt(room)} of room, below min_tokens ${fmt(settings.minTokens)}: the hot path falls back here and pi's compaction runs`);

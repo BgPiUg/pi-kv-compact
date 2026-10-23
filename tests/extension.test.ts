@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
-import { FALLBACK_ENTRY, parseThreshold, sessionStats, summaryCap, SUMMARY_SLACK } from "../extensions/commands.ts";
+import { describeCap, FALLBACK_ENTRY, parseThreshold, sessionStats, summaryCap, SUMMARY_SLACK, describeThreshold } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
 import { streamSummary } from "../extensions/request.ts";
 import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
@@ -36,6 +36,8 @@ const finalReply = {
 	stopReason: "stop",
 	timestamp: ts,
 };
+/** A reply with no thinking at all: the only source of `reasoning_content` is the compat flag. */
+const plainReply = { ...finalReply, content: [{ type: "text", text: "a.txt has 2 lines." }] };
 
 function wire() {
 	const handlers = new Map<string, Function>();
@@ -506,7 +508,33 @@ describe("falls back to pi's compaction", () => {
 		assert.equal(result, undefined);
 		assert.equal(calls.length, 0, "no summary request was sent");
 		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9,976 left of 1,000,000, below min_tokens 12,288\)/);
-		assert.match(entries[0].data.reason, /below min_tokens 12288|below min_tokens 12,288/);
+		assert.match(entries[0].data.reason, /below min_tokens 12,288/);
+	});
+	it("min_tokens 0 with no room at all falls back rather than send a cap of 0", async () => {
+		// 1,000,000 − 998,976 − 1,024 = 0 of room. With the floor dropped the guard passes, but the
+		// cap floors to 0: a strict Open-compat server 400s on a zero cap and a lenient one reads it
+		// as no cap at all, so no request goes out.
+		for (const tokensBefore of [998_976, 998_975.5]) {
+			resetState();
+			const { handlers, entries } = wire();
+			const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
+			captureTurn(handlers, c);
+			const { impl, calls } = goodStream();
+			const result = await hotCompact(compactEvent({ preparation: { tokensBefore } }), c, { ...SETTINGS, minTokens: 0 }, impl);
+			assert.equal(result, undefined, `room ${tokensBefore} leaves no cap`);
+			assert.equal(calls.length, 0, "no summary request was sent");
+			assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(0 left of 1,000,000 leaves the summary nothing to write\)/);
+			assert.match(entries[0].data.reason, /leaves the summary nothing to write/);
+		}
+		// One token of room is enough: the cap is 1, small as it is, and the request goes out.
+		resetState();
+		const { handlers: h2 } = wire();
+		const c2 = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
+		captureTurn(h2, c2);
+		const { impl: i2, calls: calls2 } = goodStream();
+		const ok = await hotCompact(compactEvent({ preparation: { tokensBefore: 998_975 } }), c2, { ...SETTINGS, minTokens: 0 }, i2);
+		assert.ok(ok?.compaction, c2.messages.join("\n"));
+		assert.equal(summaryBody(calls2).max_completion_tokens, 1);
 	});
 	it("a lower min_tokens makes the same room hot again", async () => {
 		const { handlers } = wire();
@@ -600,23 +628,70 @@ describe("falls back to pi's compaction", () => {
 		handlers.get("message_end")!({ message: finalReply }, ctx(session("sub")));
 		assert.equal(state.since.length, 1, "another session's messages are not appended");
 	});
-	it("for a model whose compat changes the encoding", () =>
-		fallsBack(/compat requiresThinkingAsText is not reproduced/, (h, c) => {
-			captureTurn(h, c);
-			return { ...c, model: { ...c.model, compat: { requiresThinkingAsText: true } } };
-		}));
 	it("for a DeepSeek URL, whose compat pi-ai detects without model.compat", async () => {
-		await fallsBack(/compat requiresReasoningContentOnAssistantMessages is not reproduced/, (h, c) => {
-			captureTurn(h, c);
-			return { ...c, model: { ...c.model, baseUrl: "https://api.DeepSeek.com/v1" } };
-		});
-		resetState();
+		// The flag is reproduced now, so a DeepSeek URL compacts hot rather than falling back, and the
+		// assistant message it sends carries reasoning_content as the last key. The mock-backed check
+		// is in tests/mock.test.ts ("against mock_llm --engine deepseek"); this one pins the request
+		// body the detection produces, which the mock cannot show next to a non-DeepSeek URL.
 		const { handlers } = wire();
-		const c = ctx();
+		const c = ctx({ model: { ...ctx().model, baseUrl: "https://api.DeepSeek.com/v1", reasoning: true } });
 		captureTurn(handlers, c);
-		const own = { ...c, model: { ...c.model, baseUrl: "https://api.deepseek.com/v1", compat: { requiresReasoningContentOnAssistantMessages: false } } };
-		const result = await hotCompact(compactEvent(), own, SETTINGS, goodStream().impl);
-		assert.ok(result?.compaction, "the model's own compat wins over the detected one");
+		const { impl, calls } = goodStream();
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.ok(result?.compaction, c.messages.join("\n"));
+		assert.equal(c.messages.filter((m) => /compat .* is not reproduced/.test(m)).length, 0);
+		const body = summaryBody(calls);
+		assert.deepEqual(body.messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." });
+		assert.deepEqual(Object.keys(body.messages[2]), ["role", "content", "reasoning_content"]);
+	});
+	it("sends no reasoning_content for a DeepSeek URL whose own compat turns the flag off", async () => {
+		const { handlers } = wire();
+		const c = ctx({ model: { ...ctx().model, baseUrl: "https://api.deepseek.com/v1", reasoning: true, compat: { requiresReasoningContentOnAssistantMessages: false } } });
+		handlers.get("before_provider_request")!({ payload: payload() }, c);
+		handlers.get("message_end")!({ message: plainReply }, c);
+		const { impl, calls } = goodStream();
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.ok(result?.compaction, c.messages.join("\n"));
+		assert.deepEqual(summaryBody(calls).messages[2], { role: "assistant", content: "a.txt has 2 lines." }, "the model's own false beats the detected true");
+	});
+	it("renames a reasoning signature to reasoning_content only for opencode-go", async () => {
+		// pi-ai's rename keys on the provider, not on the DeepSeek flag: opencode-go writes the
+		// thinking as reasoning_content and adds no empty field; another provider keeps the field its
+		// signature names and adds the empty reasoning_content the DeepSeek URL calls for.
+		const signed = { ...finalReply, content: [{ type: "thinking", thinking: "It has 2 lines.", thinkingSignature: "reasoning" }, { type: "text", text: "a.txt has 2 lines." }] };
+		const go = ctx({ model: { ...ctx().model, provider: "opencode-go", baseUrl: "https://opencode.ai/inference/go/v1", reasoning: true } });
+		const { handlers: h1 } = wire();
+		h1.get("before_provider_request")!({ payload: payload() }, go);
+		h1.get("message_end")!({ message: signed }, go);
+		const { impl: i1, calls: c1 } = goodStream();
+		assert.ok((await hotCompact(compactEvent(), go, SETTINGS, i1))?.compaction, go.messages.join("\n"));
+		assert.deepEqual(summaryBody(c1).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." });
+		assert.deepEqual(Object.keys(summaryBody(c1).messages[2]), ["role", "content", "reasoning_content"]);
+
+		resetState();
+		const other = ctx({ model: { ...ctx().model, provider: "p1", baseUrl: "https://api.deepseek.com/v1", reasoning: true } });
+		const { handlers: h2 } = wire();
+		h2.get("before_provider_request")!({ payload: payload() }, other);
+		h2.get("message_end")!({ message: signed }, other);
+		const { impl: i2, calls: c2 } = goodStream();
+		assert.ok((await hotCompact(compactEvent(), other, SETTINGS, i2))?.compaction, other.messages.join("\n"));
+		assert.deepEqual(summaryBody(c2).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning: "It has 2 lines.", reasoning_content: "" });
+		assert.deepEqual(Object.keys(summaryBody(c2).messages[2]), ["role", "content", "reasoning", "reasoning_content"]);
+	});
+	it("still falls back for the compat it does not reproduce, one flag or all three", async () => {
+		for (const flags of [
+			{ requiresThinkingAsText: true },
+			{ requiresAssistantAfterToolResult: true },
+			{ requiresToolResultName: true },
+			{ requiresThinkingAsText: true, requiresAssistantAfterToolResult: true, requiresToolResultName: true },
+		]) {
+			resetState();
+			const names = Object.keys(flags).join(", ");
+			await fallsBack(new RegExp(`compat ${names} is not reproduced`), (h, c) => {
+				captureTurn(h, c);
+				return { ...c, model: { ...c.model, compat: flags } };
+			});
+		}
 	});
 	it("when the summary is empty", () =>
 		fallsBack(/came back empty/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { reasoning_content: "hmm" }, finish_reason: "stop" }] }, "[DONE]"])));
@@ -806,6 +881,22 @@ describe("encoding check against the next request", () => {
 		assert.equal(state.since.length, 0);
 	});
 
+	it("compares with the model's DeepSeek options, so a reasoning_content replay counts as a match", () => {
+		// The reply's thinking is signed "reasoning"; pi sends it as reasoning_content on opencode-go.
+		// An encoder that did not get the model's options would compare its plain field against that
+		// and count a difference where there is none.
+		const { handlers } = wire();
+		const c = ctx({ model: { ...ctx().model, provider: "opencode-go", baseUrl: "https://opencode.ai/inference/go/v1", reasoning: true } });
+		const signed = { ...finalReply, content: [{ type: "thinking", thinking: "It has 2 lines.", thinkingSignature: "reasoning" }, { type: "text", text: "a.txt has 2 lines." }] };
+		handlers.get("before_provider_request")!({ payload: payload() }, c);
+		handlers.get("message_end")!({ message: signed }, c);
+		const asPiSends = { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." };
+		const next = { ...payload(), messages: [...payload().messages, asPiSends, { role: "user", content: "go on" }] };
+		handlers.get("before_provider_request")!({ payload: next }, c);
+		assert.deepEqual([state.checks.ok, state.checks.mismatched], [1, 0], c.messages.join("\n"));
+		assert.equal(c.messages.filter((m) => /encoding differs/.test(m)).length, 0);
+	});
+
 	it("counts and reports a difference once", () => {
 		const { handlers } = wire();
 		const c = ctx();
@@ -905,6 +996,22 @@ describe("settings", () => {
 		assert.equal(readSettings(halogen).reasoning, "inherit", "Halogen loses its cache with reasoning off");
 		assert.equal(readSettings({ provider: "other", id: "HALOGEN-QWEN3.8-FLASH-NEXT-v2" }).profile?.match, "*qwen3.8-flash-next*");
 	});
+	it("the DeepSeek profile keeps reasoning as pi sent it", () => {
+		// DeepSeek's own thinkingLevelMap has no off, and the replay has to carry reasoning_content,
+		// so the profile pins reasoning to inherit rather than the llama.cpp-style off.
+		const s = readSettings({ provider: "opencode-go", id: "deepseek-v4.1-flash" });
+		assert.equal(s.reasoning, "inherit");
+		assert.equal(s.sources.reasoning, "profile *deepseek*");
+		assert.match(s.profile!.note, /thinkingLevelMap has no off/);
+		// The glob covers the direct provider too, and matches case-insensitively.
+		assert.equal(readSettings({ provider: "deepseek", id: "deepseek-chat" }).profile?.match, "*deepseek*");
+		assert.equal(readSettings({ provider: "x", id: "DeepSeek-V4" }).profile?.match, "*deepseek*");
+		// A user setting still wins over the profile.
+		write({ reasoning: "off" });
+		assert.equal(readSettings({ provider: "opencode-go", id: "deepseek-v4.1-flash" }).reasoning, "off");
+		assert.equal(readSettings({ provider: "opencode-go", id: "deepseek-v4.1-flash" }).sources.reasoning, "settings");
+	});
+
 	it("a profile can set min_tokens too, and the layers still order the same way", () => {
 		const profile = { match: "floored/*", min_tokens: 4096, note: "a profile that asks for less room" };
 		PROFILES.push(profile);
@@ -1019,7 +1126,8 @@ describe("/hot-compact", () => {
 			for (const option of ["[status]", "threshold", "threshold 75%", "help"]) assert.ok(out.includes(`/hot-compact ${option}`), option);
 			// The settings the command documents, with the floor's default and how to drop it.
 			assert.match(out, /max_tokens caps the summary request; min_tokens \(12,288\) is the least room the window must leave/);
-			assert.match(out, /below which the hot path falls back to pi's own compaction\. min_tokens 0 drops the floor\./);
+			assert.match(out, /below which the hot path falls back to pi's own compaction\. min_tokens 0 drops the floor;/);
+			assert.match(out, /a window that leaves the summary no room at all falls back either way/);
 		}
 		assert.match(await run("bogus"), /^unknown option: bogus/);
 	});
@@ -1073,6 +1181,33 @@ describe("/hot-compact", () => {
 		// The model's own cap shows in the line when it is the smaller of the two.
 		const model = { ...ctx().model, maxTokens: 4096 };
 		assert.match(await run("threshold", { model }), /so the cap is 4,096 \(max_tokens 16,384, model maxTokens 4,096, min_tokens 12,288\)/);
+	});
+
+	it("the cap it displays is never negative, though the room beside it is", () => {
+		// A token estimate can pass the window: the cap floors below zero there, and the reports say 0
+		// while the room keeps its sign, so the line still shows how far past the window we are.
+		const settings = { maxTokens: 16_384, minTokens: 0 };
+		const t = { key: "p/m", window: 1_000_000, reserve: 16_384, source: "pi's default", at: 983_616, modelMaxTokens: 384_000 };
+		const out = describeThreshold({ ...t, at: 999_500 } as any, settings, { tokens: 999_500, percent: 99.95 });
+		assert.match(out, /context now: 999,500 tokens \(100%\); the summary gets 0 there, with -524 of room/);
+		assert.doesNotMatch(out, /the summary gets -524/);
+		const cap = describeCap(settings, { contextWindow: 1_000_000, maxTokens: 384_000 }, { tokens: 999_500, percent: 99.95 });
+		assert.match(cap.join("\n"), /summary cap now: 0 tokens at 999,500 of 1,000,000 tokens \(room -524/);
+		assert.doesNotMatch(cap.join("\n"), /cap now: -524/);
+		// The trigger line is clamped the same way when the reserve is under pi's own slack.
+		const tinyTrigger = describeThreshold({ key: "p/m", window: 1000, reserve: 500, source: "global", at: 500 } as any, { maxTokens: 16_384, minTokens: 0 }, undefined);
+		assert.match(tinyTrigger, /at the trigger the room is -524 tokens, so the cap is 0/);
+	});
+
+	it("with min_tokens already 0 the advice is only the window", () => {
+		const t = { key: "p/m", window: 1000, reserve: 1000, source: "global", at: 0 };
+		// A 1,000-token window cannot keep 1,024 of slack above any threshold, at a zero floor.
+		const atZero = describeThreshold(t as any, { maxTokens: 16_384, minTokens: 0 }, undefined);
+		assert.match(atZero, /no threshold of a 1,000-token window leaves it: pick a larger window/);
+		assert.doesNotMatch(atZero, /lower min_tokens/);
+		// With a floor above zero the advice keeps both halves.
+		const atFloor = describeThreshold(t as any, { maxTokens: 16_384, minTokens: 12_288 }, undefined);
+		assert.match(atFloor, /no threshold of a 1,000-token window leaves it: lower min_tokens or pick a larger window/);
 	});
 
 	it("threshold says so when no threshold of the window can leave the room", async () => {

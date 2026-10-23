@@ -14,7 +14,7 @@ import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
-import { encodeMessages, Unencodable } from "./encode.ts";
+import { encodeMessages, type EncodeOptions, Unencodable } from "./encode.ts";
 import { globMatch, type ModelSettings, PROFILES } from "./profiles.ts";
 import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary, type SummaryOutcome } from "./request.ts";
 
@@ -293,7 +293,7 @@ function isAgentPayload(payload: any): boolean {
 function checkEncoding(ctx: any, previous: any, next: any): void {
 	let encoded: any[];
 	try {
-		encoded = encodeMessages(convertToLlm(state.since), { images: imagesSent(ctx) });
+		encoded = encodeMessages(convertToLlm(state.since), encoderOptions(ctx));
 	} catch (error) {
 		if (error instanceof Unencodable) {
 			state.checks.unencodable++;
@@ -422,12 +422,15 @@ export function summaryHeaders(captured: Record<string, string | null>, auth: an
 	return headers;
 }
 
-/** pi-ai compat flags that change the encoding; encode.ts reproduces the defaults only. */
+/**
+ * pi-ai compat flags that change the encoding in a way `encode.ts` does not reproduce; with any
+ * of them on the hot path falls back. `requiresReasoningContentOnAssistantMessages` is off this
+ * list: DeepSeek's field is reproduced, and its option is read from the same place pi-ai reads it.
+ */
 const UNSUPPORTED_COMPAT = [
 	"requiresThinkingAsText",
 	"requiresAssistantAfterToolResult",
 	"requiresToolResultName",
-	"requiresReasoningContentOnAssistantMessages",
 ];
 
 /**
@@ -435,10 +438,24 @@ const UNSUPPORTED_COMPAT = [
  * derives from the provider and URL. Of these flags it derives only one, for DeepSeek.
  */
 function compatFlag(model: any, flag: string): boolean {
-	const own = model.compat?.[flag];
+	const own = model?.compat?.[flag];
 	if (own !== undefined) return Boolean(own);
-	const deepSeek = model.provider === "deepseek" || String(model.baseUrl ?? "").toLowerCase().includes("deepseek.com");
+	const deepSeek = model?.provider === "deepseek" || String(model?.baseUrl ?? "").toLowerCase().includes("deepseek.com");
 	return flag === "requiresReasoningContentOnAssistantMessages" && deepSeek;
+}
+
+/**
+ * The model fields `encodeMessages` has to be given to match what pi sends for this model:
+ * the images rule, `model.reasoning`, `model.provider` (the opencode-go rename) and the
+ * DeepSeek `reasoning_content` flag, detected the way pi-ai detects it.
+ */
+function encoderOptions(ctx: any): EncodeOptions {
+	return {
+		images: imagesSent(ctx),
+		reasoning: Boolean(ctx?.model?.reasoning),
+		provider: ctx?.model?.provider,
+		requiresReasoningContentOnAssistantMessages: compatFlag(ctx?.model, "requiresReasoningContentOnAssistantMessages"),
+	};
 }
 
 /** Whether pi sends images to this model: it takes them and `images.blockImages` is off. */
@@ -499,10 +516,16 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	if (room < settings.minTokens) {
 		return fallBack(ctx, `no room in the context window for the summary (${fmt(room)} left of ${fmt(model.contextWindow)}, below min_tokens ${fmt(settings.minTokens)})`);
 	}
+	if (maxTokens <= 0) {
+		// With `min_tokens 0` the floor lets any room through, but a room under one token floors to a
+		// cap of 0: a strict Open-compat server 400s on it and a lenient one reads it as no cap at
+		// all. The room is floored for the same reason the cap is.
+		return fallBack(ctx, `no room in the context window for the summary (${fmt(Math.floor(room))} left of ${fmt(model.contextWindow)} leaves the summary nothing to write)`);
+	}
 
 	let appended: any[];
 	try {
-		appended = encodeMessages(convertToLlm(state.since), { images: imagesSent(ctx) });
+		appended = encodeMessages(convertToLlm(state.since), encoderOptions(ctx));
 	} catch (error) {
 		if (error instanceof Unencodable) return fallBack(ctx, `cannot encode ${error.message}`);
 		throw error;

@@ -101,6 +101,7 @@ Built-in profiles, from measurements:
 |---|---|---|---|
 | `*qwen3.8-flash-next*` | `inherit` | 16384 | Halogen 0.18.3 re-renders the prompt for any change to `thinking` or `reasoning_effort` (also from `medium` to `low` or `high`), and nothing is reused. Summaries of 236K–293K-token sessions took 2.0K–2.8K tokens |
 | `*Spark_X2.5_4B*` | `off` | 8192 | llama.cpp keeps the whole cache with reasoning off: a 235K-token session took a 2.3K-token summary in 5 min. With reasoning on (`medium`) one of four summaries ran past 16,384 tokens; the others took 2.8K–5.5K tokens and 6–12 min |
+| `*deepseek*` | `inherit` | 16384 (default) | DeepSeek's own `thinkingLevelMap` has no `off`, and the replay has to carry `reasoning_content` on every assistant turn, so the profile pins only `reasoning` and leaves the cap at the default. The opencode Go proxy reports reuse in whole 128-token blocks (samples 2026-10-22) |
 
 `"off"` switches reasoning off in the dialect pi used for the request (`thinking`,
 `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning`). On llama.cpp it also
@@ -149,12 +150,15 @@ a wall, so the fallback rests on the room alone: under `min_tokens` the hot path
 pi's own compaction runs.
 
 At pi's default reserve (16,384) the room at the trigger is at most 15,360, under the default
-`max_tokens` of 16,384, so a compaction there is always capped — and one that lands exactly on
-the trigger never falls back for room. Only the overshoot can. The floor is what it has to stay
-inside: 15,360 − 12,288 = 3,072, so a turn that crosses the trigger by more than about 3K
-tokens leaves less than `min_tokens` and pi's compaction runs instead. Raise `min_tokens` to
-insist on more room, lower it to take a hot compaction on less, or set it to `0` to drop the
-floor and send the summary with whatever room the window leaves.
+`max_tokens` of 16,384, so a compaction there is always capped — and with the default
+`min_tokens` of 12,288 one that lands exactly on the trigger never falls back for room. Only the
+overshoot can. The floor is what it has to stay inside: 15,360 − 12,288 = 3,072, so a turn that
+crosses the trigger by more than about 3K tokens leaves less than `min_tokens` and pi's
+compaction runs instead. Raise `min_tokens` to insist on more room — above 15,360 it refuses even
+an exact-trigger compaction, and `threshold` says so — lower it to take a hot compaction on less,
+or set it to `0` to drop the floor and take whatever room the window leaves, down to the last
+token. A window that leaves nothing is still a fallback: a cap of 0 is not a request a server
+accepts, so the hot path stands down rather than send one.
 
 `/hot-compact status` and `/hot-compact threshold` both say what the cap will be — at the
 current context size, and at the trigger — and `threshold` warns when the room at the trigger is
@@ -167,6 +171,34 @@ carries `summaryTokens` and `reasoningTokens` where the server reports
 this extension counted, which is the only reasoning figure a server that reports no token count
 gives. `state.last`, `status` and the session statistics show the two apart, labelled with which
 one they rest on.
+
+### DeepSeek
+
+`opencode-go/deepseek-v4.1-flash` carries `requiresReasoningContentOnAssistantMessages` in its own
+`compat`, and the direct `deepseek` provider gets it from pi-ai's detection; either way it used to
+send every DeepSeek compaction to pi. The flag does one thing in pi-ai, and the encoder does the
+same: an assistant message that has no `reasoning_content` of its own gets `reasoning_content: ""`,
+written **last** — after `tool_calls` and `reasoning_details` — because the key order is part of
+the bytes the server cached (`openai-completions.js:1049`). Two shapes come out of the samples:
+
+```
+{"role":"assistant","content":null,"tool_calls":[…],"reasoning_content":""}   a tool-call turn
+{"role":"assistant","content":"…","reasoning_content":"…the thinking…"}       an answer with thinking
+```
+
+The second is the other half of the picture: `opencode-go` hands thinking back under the field name
+`reasoning` and expects it as `reasoning_content` on the replay, so pi-ai renames a first thinking
+block's `"reasoning"` signature to `reasoning_content` (`:1006`) and the encoder renames it too.
+The rename keys on the provider, not on the flag: a `deepseek` provider keeps the `reasoning` field
+its signature names and adds the empty `reasoning_content` after it.
+
+pi-ai detects the flag itself for a `deepseek` provider or a `deepseek.com` URL when the model sets
+no `compat` of its own; the extension reads it the same way, and the model's own `compat` value wins
+over the detected one either way.
+
+The proxy reports prefix reuse in whole 128-token blocks — 1,280 of a 1,343-token prompt on an exact
+replay in the samples — and reports it as `usage.prompt_tokens_details.cached_tokens`, the first of
+the readers. A replay is a cache hit through it, so the hot path is worth running there.
 
 ## Commands
 
@@ -207,12 +239,13 @@ It returns nothing, and pi compacts as usual, when:
 - the model or its provider changed since the captured request, or its API is not `openai-completions`;
 - pi added a system message since the captured request (tools were added or removed, for example by
   an MCP server connecting): the captured request's tools and prompt start no longer apply;
-- the model's `compat` sets a flag that changes the encoding (`requiresThinkingAsText`,
-  `requiresAssistantAfterToolResult`, `requiresToolResultName`,
-  `requiresReasoningContentOnAssistantMessages`), or pi-ai detects one (the last, for a DeepSeek
-  provider or URL without its own `compat`);
+- the model's `compat` sets a flag that changes the encoding and is not reproduced
+  (`requiresThinkingAsText`, `requiresAssistantAfterToolResult`, `requiresToolResultName`);
+  `requiresReasoningContentOnAssistantMessages` is off that list — DeepSeek's field is
+  reproduced, see [DeepSeek](#deepseek) below;
 - the window leaves the summary less than `min_tokens` of room over the context (at pi's default
-  reserve, a turn that crosses the trigger by more than about 3K tokens);
+  reserve, a turn that crosses the trigger by more than about 3K tokens), or leaves it nothing at
+  all with the floor dropped;
 - a message since the captured request cannot be encoded (an image in a tool result, structured
   reasoning details, a user image pi would not send because the model takes no images or
   `images.blockImages` is on);
@@ -238,6 +271,13 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
   call that got no result is answered with `No result provided`, since servers reject the request
   otherwise.
 - `tool_choice` is removed: on Halogen `"none"` drops the tools from the rendered prompt.
+- The DeepSeek `reasoning_content` field and the `opencode-go` signature rename are reproduced in
+  the same place and the same order pi-ai writes them, because the key order is part of the bytes
+  the server cached. See [DeepSeek](#deepseek).
+- The reuse is read wherever the provider puts it, in pi-ai's order: `usage.prompt_tokens_details.cached_tokens`
+  (OpenAI, OpenRouter, and the opencode DeepSeek proxy), `usage.prompt_cache_hit_tokens` (DeepSeek's
+  own field), `usage.cached_tokens` (Kimi), and last `timings.cache_n` (llama.cpp, which reports it
+  outside `usage` entirely). A zero an earlier reader reported stays a zero.
 - The headers pi sent with the captured request (`before_provider_headers`) are reused, so routing
   headers such as session affinity send the summary to the same server slot. Headers of other
   requests (pi's own summaries, another extension's) are not, and the model's credentials are
@@ -251,4 +291,9 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ```sh
 npm install --ignore-scripts   # pi 1.3.0 as a dev dependency, for convertToLlm and the reference encoder
 npm test                       # node --test, Node 24 (TypeScript type stripping)
+python3 -m pytest -q           # the same suite through the wrapper in tests/py/ (one case per test file)
 ```
+
+The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if
+`tests/mock.ts` says it is missing. Start it with `startMock(args)` and stop it in the test's
+`after()`; `--engine` picks the personality (`llama`, `halogen`, `deepseek`, `anthropic`).

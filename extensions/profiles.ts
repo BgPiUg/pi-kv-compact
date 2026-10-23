@@ -39,6 +39,14 @@ export const PROFILES: Profile[] = [
 			"and wrote a 2.3K-token summary in 5 min; with reasoning on (medium) one of four summaries ran " +
 			"past 16,384 tokens and the others took 2.8K–5.5K tokens and 6–12 min.",
 	},
+	{
+		match: "*deepseek*",
+		reasoning: "inherit",
+		note:
+			"DeepSeek through the opencode Go proxy (samples 2026-10-22): the model's thinkingLevelMap has " +
+			"no off, so reasoning stays as pi sent it; the replay carries reasoning_content on every " +
+			"assistant turn and the proxy reports reuse in whole 128-token blocks.",
+	},
 ];
 
 /** A glob on `<provider>/<model id>`: `*` any run, `?` one character, case-insensitive. */

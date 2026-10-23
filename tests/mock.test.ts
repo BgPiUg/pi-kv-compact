@@ -11,13 +11,15 @@ const SETTINGS = { enabled: true, reasoning: "inherit" as const, maxTokens: 4096
  * logged, and the reply the agent turn produced.
  */
 async function compactAfterTurn(opts: {
+	mock: Mock;
 	handlers: Map<string, Function>;
 	ctx: any;
 	tokensBefore: number;
 	customInstructions?: string;
 	settings?: any;
+	payload?: any;
 }) {
-	const payload = {
+	const payload = opts.payload ?? {
 		model: "mock-model",
 		messages: [
 			{ role: "system", content: "You are a coding agent. ".repeat(50) },
@@ -59,7 +61,7 @@ async function compactAfterTurn(opts: {
 		signal: new AbortController().signal,
 	};
 	const result = await hotCompact(event, opts.ctx, opts.settings ?? SETTINGS);
-	const logged = (await mockRequests()).filter((r: any) => r.path === "/v1/chat/completions");
+	const logged = (await opts.mock.requests()).filter((r: any) => r.path === "/v1/chat/completions");
 	return { result, summaryRequest: logged.at(-1), turnRequests: logged.length };
 }
 
@@ -94,7 +96,7 @@ describe("against mock_llm", () => {
 
 	it("the summary request extends the prefix the server cached on the agent turn", async () => {
 		const { handlers, c } = wire({ contextWindow: 100_000 });
-		const { result, summaryRequest, turnRequests } = await compactAfterTurn({ handlers, ctx: c, tokensBefore: 1000 });
+		const { result, summaryRequest, turnRequests } = await compactAfterTurn({ mock, handlers, ctx: c, tokensBefore: 1000 });
 		assert.ok(result?.compaction, "a hot compaction, not a fallback");
 		const hc = result.compaction.details.hotCompact;
 		assert.equal(turnRequests, 2, "the agent turn and the summary");
@@ -111,6 +113,7 @@ describe("against mock_llm", () => {
 		// 1,000,000 − 983,616 − 1,024 = 15,360: under max_tokens, over the 12,288 floor.
 		const { handlers, c } = wire({ contextWindow: 1_000_000, maxTokens: 384_000 });
 		const { result, summaryRequest } = await compactAfterTurn({
+			mock,
 			handlers,
 			ctx: c,
 			tokensBefore: 1_000_000 - 16_384,
@@ -126,6 +129,7 @@ describe("against mock_llm", () => {
 		const { handlers, c } = wire({ contextWindow: 1_000_000, maxTokens: 384_000 });
 		// 1,000,000 − 989,000 − 1,024 = 9,976 of room, under the 12,288 floor.
 		const { result, turnRequests } = await compactAfterTurn({
+			mock,
 			handlers,
 			ctx: c,
 			tokensBefore: 989_000,
@@ -141,6 +145,7 @@ describe("against mock_llm", () => {
 		// reasoning model does; the tag rides in the summary instruction's "Additional focus".
 		const { handlers, c } = wire({ contextWindow: 100_000 });
 		const { result, summaryRequest } = await compactAfterTurn({
+			mock,
 			handlers,
 			ctx: c,
 			tokensBefore: 1000,
@@ -160,6 +165,7 @@ describe("against mock_llm", () => {
 		// The mock answers with `finish_reason: length` for its length scenario.
 		const { handlers, c } = wire({ contextWindow: 1_000_000, maxTokens: 384_000 });
 		const { result } = await compactAfterTurn({
+			mock,
 			handlers,
 			ctx: c,
 			tokensBefore: 1_000_000 - 16_384,
@@ -168,5 +174,128 @@ describe("against mock_llm", () => {
 		});
 		assert.equal(result, undefined);
 		assert.match(c.messages.at(-1)!, /the summary hit the max_tokens cap \(15,360\)/);
+	});
+});
+
+/**
+ * `--engine deepseek`: the chat route answering in the shape the opencode Go proxy does, from
+ * `tests/fixtures/opencode/deepseek/`. This is the DeepSeek task's end-to-end check — the model
+ * that used to fall back because of `requiresReasoningContentOnAssistantMessages` now compacts
+ * hot, and the reuse it reports comes from `usage.prompt_tokens_details.cached_tokens` in whole
+ * 128-token blocks.
+ */
+describe("against mock_llm --engine deepseek", () => {
+	const DS = "deepseek-v4.1-flash";
+	let ds: Mock;
+	before(async () => {
+		ds = await startMock(["--engine", "deepseek", "--model-id", DS, "--model", DS]);
+	});
+	after(async () => {
+		await ds?.stop();
+	});
+	beforeEach(async () => {
+		resetState();
+		await ds.clear();
+	});
+
+	/** The same wiring as above, for the DeepSeek model pi-workflow-research runs. */
+	const wireDs = () => {
+		const handlers = new Map<string, Function>();
+		piHotCompact({ on: (name: string, fn: Function) => handlers.set(name, fn) });
+		const messages: string[] = [];
+		const c: any = {
+			messages,
+			hasUI: true,
+			ui: { notify: (m: string) => messages.push(m) },
+			model: {
+				api: "openai-completions",
+				id: DS,
+				provider: "deepseek",
+				baseUrl: `${ds.url}/v1`,
+				reasoning: true,
+				contextWindow: 1_000_000,
+				maxTokens: 384_000,
+				cost: { input: 0.28, output: 0.42, cacheRead: 0.028 },
+			},
+			modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: {} }) },
+		};
+		return { handlers, c, messages };
+	};
+
+	const dsPayload = () => ({
+		model: DS,
+		messages: [
+			{ role: "system", content: "You are a coding agent. ".repeat(50) },
+			{ role: "user", content: "Count the lines in a.txt and tell me." },
+		],
+		stream: true,
+		stream_options: { include_usage: true },
+		max_tokens: 512,
+	});
+
+	it("compacts hot where the DeepSeek compat used to force a fallback", async () => {
+		const { handlers, c, messages } = wireDs();
+		const { result, summaryRequest } = await compactAfterTurn({
+			mock: ds,
+			handlers,
+			ctx: c,
+			tokensBefore: 1_000_000 - 16_384,
+			settings: { ...SETTINGS, maxTokens: 16_384 },
+			payload: dsPayload(),
+		});
+		assert.ok(result?.compaction, `the DeepSeek model compacts hot: ${messages.join("\n")}`);
+		assert.equal(messages.filter((m) => /compat .* is not reproduced/.test(m)).length, 0, "no compat fallback");
+		// The appended assistant turn carries the field DeepSeek requires, and it is the last key.
+		const appended = summaryRequest.body.messages[2];
+		assert.equal(appended.role, "assistant");
+		assert.deepEqual(Object.keys(appended), ["role", "content", "reasoning_content"]);
+		assert.equal(appended.reasoning_content, "", "an answer with no thinking of its own sends the empty field");
+	});
+
+	it("reads the reuse from prompt_tokens_details.cached_tokens, as the samples report it", async () => {
+		const { handlers, c, messages } = wireDs();
+		const { result, summaryRequest } = await compactAfterTurn({
+			mock: ds,
+			handlers,
+			ctx: c,
+			tokensBefore: 1_000_000 - 16_384,
+			settings: { ...SETTINGS, maxTokens: 16_384 },
+			payload: dsPayload(),
+		});
+		const hc = result.compaction.details.hotCompact;
+		const reported = summaryRequest.usage.prompt_tokens_details.cached_tokens;
+		assert.equal(typeof reported, "number", "the engine reports reuse in prompt_tokens_details.cached_tokens");
+		assert.equal(hc.cachedTokens, reported, "the extension read that field, not another one");
+		assert.ok(hc.cachedTokens > 0, `the replay was a cache hit: ${hc.cachedTokens}`);
+		assert.equal(hc.cachedTokens % 128, 0, "the proxy counts reuse in whole 128-token blocks");
+		assert.ok(hc.cachedTokens < hc.promptTokens, "the appended messages are the new tokens");
+		assert.match(messages.at(-1)!, new RegExp(`reused ${hc.cachedTokens} of ${hc.promptTokens} prompt tokens`));
+		// Priced with the reuse: the input is what is left over the cached part.
+		assert.equal(result.compaction.usage.cacheRead, hc.cachedTokens);
+		assert.equal(result.compaction.usage.input, hc.promptTokens - hc.cachedTokens);
+	});
+
+	it("the reasoning the engine reports is counted apart from the summary", async () => {
+		// The engine's reasoning scenario streams `reasoning_content` and reports
+		// `completion_tokens_details.reasoning_tokens`, as sample 002 does (227 of 265), so the
+		// split pi-ai reads is known here and the summary is what is left of the total.
+		const { handlers, c, messages } = wireDs();
+		const { result, summaryRequest } = await compactAfterTurn({
+			mock: ds,
+			handlers,
+			ctx: c,
+			tokensBefore: 1_000_000 - 16_384,
+			customInstructions: "[mock:reasoning]",
+			settings: { ...SETTINGS, maxTokens: 16_384 },
+			payload: dsPayload(),
+		});
+		assert.ok(result?.compaction, messages.join("\n"));
+		const hc = result.compaction.details.hotCompact;
+		assert.ok(hc.reasoningChars > 0, `reasoning streamed: ${hc.reasoningChars} chars`);
+		assert.equal(typeof hc.reasoningTokens, "number", "the engine reported the reasoning in tokens");
+		assert.ok(hc.reasoningTokens > 0);
+		assert.equal(hc.summaryTokens, hc.completionTokens - hc.reasoningTokens, "the summary is the total less the reasoning");
+		assert.equal(hc.reasoningTokens, summaryRequest.usage.completion_tokens_details.reasoning_tokens);
+		assert.match(messages.at(-1)!, new RegExp(`${hc.summaryTokens}-token summary \\+ ${hc.reasoningTokens} reasoning tokens`));
 	});
 });

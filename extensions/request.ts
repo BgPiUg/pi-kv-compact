@@ -147,7 +147,16 @@ async function readSummary(
 	return out;
 }
 
-/** Prompt tokens the server reused: OpenAI's cached_tokens, else llama.cpp's timings.cache_n. */
+/**
+ * Prompt tokens the server reused, read in pi-ai's order (`parseChunkUsage` in pi-ai's
+ * openai-completions.js:1167): OpenAI/OpenRouter's `prompt_tokens_details.cached_tokens`,
+ * DeepSeek's `prompt_cache_hit_tokens`, Kimi's top-level `cached_tokens`, and last llama.cpp's
+ * `timings.cache_n`, which is not a usage field at all. The opencode DeepSeek samples report
+ * reuse as `prompt_tokens_details.cached_tokens` in whole 128-token blocks, so that stays the
+ * first reader; the other two are for providers that put the count elsewhere. A zero from an
+ * earlier reader wins over a later one, as it does in pi-ai: `??`, not `||`.
+ */
 export function cachedTokens(outcome: SummaryOutcome): number {
-	return outcome.usage?.prompt_tokens_details?.cached_tokens ?? outcome.timings?.cache_n ?? 0;
+	const usage = outcome.usage;
+	return usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens ?? usage?.cached_tokens ?? outcome.timings?.cache_n ?? 0;
 }

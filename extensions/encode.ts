@@ -1,8 +1,10 @@
 /**
  * Encode pi messages the way pi-ai's openai-completions provider does
  * (`convertMessages` in @earendil-works/pi-ai/api/openai-completions), for the
- * default compat: no `requiresAssistantAfterToolResult`, `requiresThinkingAsText`,
- * `requiresToolResultName` or `requiresReasoningContentOnAssistantMessages`.
+ * default compat: no `requiresAssistantAfterToolResult`, `requiresThinkingAsText`
+ * or `requiresToolResultName`. `requiresReasoningContentOnAssistantMessages`
+ * (DeepSeek) and the `opencode-go` signature rename are reproduced; see
+ * {@link EncodeOptions}.
  *
  * Only the messages that follow the captured request are encoded here, so a
  * mismatch in the text costs prompt-cache reuse only. Structure is another matter:
@@ -55,7 +57,29 @@ function encodeUser(msg: any, images: boolean): any | undefined {
 	return content.length > 0 ? { role: "user", content } : undefined;
 }
 
-function encodeAssistant(msg: any): any | undefined {
+/**
+ * What the assistant encoding needs from the model, as pi-ai reads it from `model`:
+ * - `reasoning` and `requiresReasoningContentOnAssistantMessages` together add
+ *   `reasoning_content: ""` to an assistant message that has none (pi-ai:1049-1052). Every
+ *   assistant message in the opencode DeepSeek samples carries the field — empty on a tool-call
+ *   turn, the thinking text on an answer — and it is written last, after `tool_calls` and
+ *   `reasoning_details`, so the key order and with it the bytes of the cached prefix depend on it.
+ * - `provider` renames a first thinking block's `"reasoning"` signature to
+ *   `reasoning_content` on `opencode-go` (pi-ai:1006-1008), which is how that proxy
+ *   hands thinking back and expects to receive it.
+ */
+export interface EncodeOptions {
+	/** Whether pi sends images to this model. */
+	images?: boolean;
+	/** `model.reasoning`. */
+	reasoning?: boolean;
+	/** `model.provider`. */
+	provider?: string;
+	/** `compat.requiresReasoningContentOnAssistantMessages`. */
+	requiresReasoningContentOnAssistantMessages?: boolean;
+}
+
+function encodeAssistant(msg: any, opts: EncodeOptions): any | undefined {
 	const out: any = { role: "assistant", content: null };
 	const text = msg.content
 		.filter((b: any) => b.type === "text" && b.text.trim().length > 0)
@@ -72,7 +96,9 @@ function encodeAssistant(msg: any): any | undefined {
 	if (text.length > 0) out.content = text;
 	if (thinking.length > 0) {
 		// The first block's signature names the field; pi-ai ignores any other signature.
-		const signature = thinking[0].thinkingSignature;
+		let signature = thinking[0].thinkingSignature;
+		// opencode-go hands thinking back as `reasoning` and expects `reasoning_content` on the replay.
+		if (opts.provider === "opencode-go" && signature === "reasoning") signature = "reasoning_content";
 		if (REASONING_FIELDS.includes(signature)) out[signature] = thinking.map((b: any) => b.thinking).join("\n");
 	}
 	if (calls.length > 0) {
@@ -82,6 +108,8 @@ function encodeAssistant(msg: any): any | undefined {
 			function: { name: c.name, arguments: JSON.stringify(c.arguments) },
 		}));
 	}
+	// Last key, as pi-ai writes it: after tool_calls and reasoning_details.
+	if (opts.requiresReasoningContentOnAssistantMessages && opts.reasoning && out.reasoning_content === undefined) out.reasoning_content = "";
 	const hasContent = typeof out.content === "string" && out.content.length > 0;
 	return hasContent || out.tool_calls ? out : undefined;
 }
@@ -102,9 +130,10 @@ function encodeToolResult(msg: any): any {
  * to pi's own compaction. As pi-ai's transformMessages does, a missing content is
  * empty, a failed or aborted assistant turn is left out, and a tool call that got
  * no result before the next assistant or user message (or the end) is answered
- * with an error result.
+ * with an error result. `opts` carries the model fields pi-ai reads while
+ * encoding assistant messages; see {@link EncodeOptions}.
  */
-export function encodeMessages(messages: any[], opts: { images?: boolean } = {}): any[] {
+export function encodeMessages(messages: any[], opts: EncodeOptions = {}): any[] {
 	const images = opts.images ?? true;
 	const out: any[] = [];
 	let pending: any[] = [];
@@ -127,7 +156,7 @@ export function encodeMessages(messages: any[], opts: { images?: boolean } = {})
 			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 			const calls = msg.content.filter((b: any) => b.type === "toolCall");
 			if (calls.length > 0) pending = calls;
-			encoded = encodeAssistant(msg);
+			encoded = encodeAssistant(msg, opts);
 		} else if (msg.role === "toolResult") {
 			answered.add(msg.toolCallId);
 			encoded = encodeToolResult(msg);
