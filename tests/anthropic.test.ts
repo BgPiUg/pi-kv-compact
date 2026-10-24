@@ -181,6 +181,21 @@ describe("anthropic encoder against pi-ai's convertMessages", () => {
 		);
 	});
 
+	it("gathers tool results across an assistant turn that was dropped", async () => {
+		await sameAsPiAi(
+			[
+				user("q"),
+				asst([{ type: "toolCall", id: "tu_1", name: "bash", arguments: {} }], { stopReason: "toolUse" }),
+				toolResult("tu_1", "A"),
+				asst([{ type: "toolCall", id: "tu_9", name: "bash", arguments: {} }], { stopReason: "aborted" }),
+				toolResult("tu_9", "B"),
+				user("next"),
+			],
+			{},
+			"results across a dropped turn",
+		);
+	});
+
 	it("encodes a user image as a base64 block", async () => {
 		await sameAsPiAi([user([{ type: "text", text: "look" }, { type: "image", mimeType: "image/png", data: "AAAA" }])], {}, "user image");
 	});

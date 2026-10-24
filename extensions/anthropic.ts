@@ -138,8 +138,9 @@ export function encodeAnthropicMessages(messages: any[], opts: AnthropicEncodeOp
 			if (encoded) out.push(encoded);
 		} else if (msg.role === "assistant") {
 			closePending();
-			flushRun();
+			// A dropped turn leaves the run open: pi-ai drops it before it gathers tool results.
 			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+			flushRun();
 			const calls = msg.content.filter((b: any) => b.type === "toolCall");
 			if (calls.length > 0) pending = calls;
 			const encoded = encodeAssistant(msg, opts);

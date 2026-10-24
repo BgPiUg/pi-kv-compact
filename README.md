@@ -337,13 +337,10 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
   requests (pi's own summaries, another extension's) are not, and the model's credentials are
   resolved afresh and win over captured ones. With several llama.cpp slots and no affinity, the
   request can land on a slot without the cache. On `anthropic-messages` the fresh key goes out as a
-  bare `x-api-key` rather than a bearer token, and the captured `anthropic-version` and
-  `anthropic-beta` are kept: the cached prefix was written under them.
-- The headers pi sent with the captured request (`before_provider_headers`) are reused, so routing
-  headers such as session affinity send the summary to the same server slot. Headers of other
-  requests (pi's own summaries, another extension's) are not, and the model's credentials are
-  resolved afresh and win over captured ones. With several llama.cpp slots and no affinity, the
-  request can land on a slot without the cache.
+  bare `x-api-key` rather than a bearer token, and the captured `anthropic-version` is kept: the
+  cached prefix was written under it. An `anthropic-beta` set in the provider's own headers is
+  replayed too; one that pi-ai derives inside the SDK never reaches `before_provider_headers`, so
+  the replay lacks it and a model that needs it falls back with "summary request failed".
 - Pi carries file lists over only from its own summaries, so the extension merges the previous
   compaction's `readFiles`/`modifiedFiles` itself and appends them as pi does.
 
