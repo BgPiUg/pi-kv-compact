@@ -91,6 +91,24 @@ A second encoder and request, chosen by `model.api`. What has to match pi-ai's
   redacted thinking, tool use and results, images left out as now), the SSE parser on
   recorded streams, and the fallback reasons.
 
+## Status (2026-10-24)
+
+Sections 1–3 are implemented, tested against mock_llm (`--engine deepseek`, `--engine anthropic`) and
+verified live with `tools/paid-compact-check.py` (a real pi session, three files read, a forced
+`compact` over RPC, then a question only the summary can answer):
+
+| Model | Tokens before | Cache read on the summary | Fresh input | Summary / reasoning tokens | Recalled |
+|---|---|---|---|---|---|
+| `opencode-go/deepseek-v4.1-flash` | 42,527 | 42,496 | 406 | 419 / 0 | 3 of 3 |
+| `opencode-go/claude-haiku-5-5` | 75,740 | 75,734 | 586 | 572 / 260 | 3 of 3 |
+
+No fallbacks, no encoder mismatches. Not yet seen live: a DeepSeek summary that reasons, a
+compaction after a long thinking history, and a `pi-workflow-research` run on these models.
+
+Open leftovers: Anthropic F2 (thinking from another model is replayed; unreachable, a model change
+falls back); DeepSeek F1 (`compatFlag` treats an explicit `null` as false, where pi-ai treats it as
+unset) and F3 (the encoder does not mirror pi-ai's cross-model thinking drop; also unreachable).
+
 ### How to verify (both)
 
 A pi session on each model past its trigger, then `/hot-compact status`: the compaction is hot,
