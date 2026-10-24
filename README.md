@@ -22,6 +22,14 @@ match, a script with a syntax error), and keeps failures that are facts about th
 get a call wrong and fix it a try or two later; listing those attempts in the summary costs room
 and invites the same mistakes. `drop_retried_failures: false` turns this off.
 
+## Supported APIs
+
+| `model.api` | | |
+|---|---|---|
+| `openai-completions` | yes | Halogen, llama.cpp, the opencode Go proxy (DeepSeek), OpenRouter, Kimi — anything speaking the Chat Completions wire shape |
+| `anthropic-messages` | yes | Anthropic and the proxies that mirror it (opencode `claude-*`); see [Anthropic](#anthropic) |
+| anything else | no | falls back to pi's compaction, naming the API |
+
 ## Measured
 
 Three `read` turns (PRD.md, two pi docs), then a compaction, then a question only the summary can
@@ -200,6 +208,38 @@ The proxy reports prefix reuse in whole 128-token blocks — 1,280 of a 1,343-to
 replay in the samples — and reports it as `usage.prompt_tokens_details.cached_tokens`, the first of
 the readers. A replay is a cache hit through it, so the hot path is worth running there.
 
+### Anthropic
+
+`anthropic-messages` is a different wire shape and a different cache, and both are the reason the
+path is written separately rather than as a variant of the OpenAI one (`extensions/anthropic.ts`).
+
+Anthropic caches what the request *marks*. A `cache_control: {"type": "ephemeral"}` on a block ends
+a breakpoint, and only the prefix up to a breakpoint is ever written or read back; a long shared
+prefix that was never marked is worth nothing. Pi marks three places — the tools, the system prompt
+and the last block of the newest message — and moves that last one forward every turn. So:
+
+- **the cache lives five minutes** (one hour where pi sends `cacheRetention: "long"`). The summary
+  has to go out while it is warm, which is what compaction right after a turn does; a summary sent
+  from a later process reads nothing and pays the full write rate for the prefix.
+- **nothing in the captured request is touched but `max_tokens`**, and no `cache_control` is added.
+  `thinking`, `tools`, `tool_choice`, `system`, `output_config` come back exactly as pi sent them.
+  A change in any of them re-renders the prompt from that segment on and the reuse is gone, which
+  is why `reasoning: "off"` falls back here instead of rewriting `thinking`.
+- **reuse is read from `usage.cache_read_input_tokens`**, and `cache_creation_input_tokens` is
+  reported next to it in the status line, because on this API a miss costs more than the tokens: a
+  5-minute write is 1.25× the input rate and a 1-hour write 2×, priced the way pi-ai's
+  `calculateCost` prices them.
+- **the instruction rides in the last appended user message** when there is one. Anthropic requires a
+  `tool_result` to sit immediately after its `tool_use`, so a summary instruction that starts a
+  second user turn right after a tool round is a request the server rejects; the text is appended as
+  a block to the turn that is already there.
+- **only `stop_reason: "end_turn"` is accepted.** `max_tokens` cut the summary short, `refusal` is
+  the model declining, `tool_use` is the model reaching for a tool, and a stream that never sent one
+  is what pi-ai itself rejects.
+
+The built-in `*claude-*` profile sets `reasoning: "inherit"` for these reasons. `reasoning: "off"`
+never changes `thinking` on this API: it falls back and says so.
+
 ## Commands
 
 ```
@@ -236,13 +276,20 @@ It returns nothing, and pi compacts as usual, when:
   compaction with no request in between. Pi also checks after each run, in the same process, so a session normally compacts at the end
   of the run that crossed the trigger, while the cache is warm;
 - the captured request belongs to another session in this process (a subagent's);
-- the model or its provider changed since the captured request, or its API is not `openai-completions`;
+- the model or its provider changed since the captured request, or its API is neither
+  `openai-completions` nor `anthropic-messages`;
+- `reasoning: "off"` is set on an `anthropic-messages` model: turning thinking off there means
+  rewriting the captured `thinking` block, and the cache is keyed on the whole rendered prompt,
+  so the reuse this path exists for would be gone;
 - pi added a system message since the captured request (tools were added or removed, for example by
   an MCP server connecting): the captured request's tools and prompt start no longer apply;
 - the model's `compat` sets a flag that changes the encoding and is not reproduced
-  (`requiresThinkingAsText`, `requiresAssistantAfterToolResult`, `requiresToolResultName`);
-  `requiresReasoningContentOnAssistantMessages` is off that list — DeepSeek's field is
-  reproduced, see [DeepSeek](#deepseek) below;
+  (`requiresThinkingAsText`, `requiresAssistantAfterToolResult`, `requiresToolResultName`; on
+  `anthropic-messages`, `supportsMidConvoEffort`, `supportsMidConvoSystemMessages` and
+  `supportsMidConvoToolChanges`, each of which puts markers in the transcript that this extension
+  cannot place back where pi puts them);
+- the credential is a Claude Code OAuth token (`sk-ant-oat…`), which pi-ai pairs with a tool-name
+  rewrite (`toClaudeCodeName`) that a raw replay would not carry;
 - the window leaves the summary less than `min_tokens` of room over the context (at pi's default
   reserve, a turn that crosses the trigger by more than about 3K tokens), or leaves it nothing at
   all with the floor dropped;
@@ -253,7 +300,8 @@ It returns nothing, and pi compacts as usual, when:
   `"disabled"` turns it off; llama.cpp's keep-alive comments, every 30 s while it processes the
   prompt, count as data), calls a tool, hits its cap (the reason names it), ends without
   `finish_reason: "stop"` (or `"end"`, which pi-ai takes as a stop too; cut off, or stopped by a
-  content filter) or comes back empty;
+  content filter) or comes back empty. On `anthropic-messages` the same rules read the API's own
+  fields: only `end_turn` is a stop, and a stream with no `stop_reason` is a fallback;
 - anything else goes wrong (an unexpected error).
 
 Each fallback says why, in the UI or on stderr in `pi -p`.
@@ -261,15 +309,19 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ## How it stays exact
 
 - `before_provider_request` gives the exact JSON body of each agent request; the last one is kept.
-  Pi's own summarization requests are ignored. If another extension later in the chain replaces
-  the body, the extension keeps the body as it was when its own handler ran.
+  Pi's own summarization requests are ignored — on `anthropic-messages` that means checking the
+  top-level `system` field too, since that is where the summarizer prompt sits on that API. If
+  another extension later in the chain replaces the body, the extension keeps the body as it was
+  when its own handler ran.
 - Messages that end after it (`message_end`) are converted with pi's `convertToLlm` and encoded the
-  way pi-ai's openai-completions provider encodes them (`extensions/encode.ts`, default compat). The
-  tests compare that encoding with pi-ai's `convertMessages`, and at run time each encoding is
-  compared with what pi actually sends next; a difference is counted and reported once (it costs
-  cache reuse, not correctness). As pi-ai does, failed and aborted turns are left out and a tool
-  call that got no result is answered with `No result provided`, since servers reject the request
-  otherwise.
+  way pi-ai encodes them for the API in use: `extensions/encode.ts` for openai-completions (default
+  compat), `extensions/anthropic.ts` for anthropic-messages. The tests compare each encoding with
+  pi-ai's own `convertMessages`, and at run time each encoding is compared with what pi actually
+  sends next; a difference is counted and reported once (it costs cache reuse, not correctness).
+  As pi-ai does, failed and aborted turns are left out and a tool call that got no result is
+  answered with `No result provided`, since servers reject the request otherwise. On the Anthropic
+  side the run-time comparison ignores `cache_control`, since pi moves its breakpoint every turn
+  and the two would differ in a place this extension deliberately does not write.
 - `tool_choice` is removed: on Halogen `"none"` drops the tools from the rendered prompt.
 - The DeepSeek `reasoning_content` field and the `opencode-go` signature rename are reproduced in
   the same place and the same order pi-ai writes them, because the key order is part of the bytes
@@ -277,7 +329,16 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 - The reuse is read wherever the provider puts it, in pi-ai's order: `usage.prompt_tokens_details.cached_tokens`
   (OpenAI, OpenRouter, and the opencode DeepSeek proxy), `usage.prompt_cache_hit_tokens` (DeepSeek's
   own field), `usage.cached_tokens` (Kimi), and last `timings.cache_n` (llama.cpp, which reports it
-  outside `usage` entirely). A zero an earlier reader reported stays a zero.
+  outside `usage` entirely). A zero an earlier reader reported stays a zero. On `anthropic-messages`
+  it is `usage.cache_read_input_tokens`, with `cache_creation_input_tokens` reported alongside so a
+  write is visible rather than hidden inside the prompt count.
+- The headers pi sent with the captured request (`before_provider_headers`) are reused, so routing
+  headers such as session affinity send the summary to the same server slot. Headers of other
+  requests (pi's own summaries, another extension's) are not, and the model's credentials are
+  resolved afresh and win over captured ones. With several llama.cpp slots and no affinity, the
+  request can land on a slot without the cache. On `anthropic-messages` the fresh key goes out as a
+  bare `x-api-key` rather than a bearer token, and the captured `anthropic-version` and
+  `anthropic-beta` are kept: the cached prefix was written under them.
 - The headers pi sent with the captured request (`before_provider_headers`) are reused, so routing
   headers such as session affinity send the summary to the same server slot. Headers of other
   requests (pi's own summaries, another extension's) are not, and the model's credentials are
@@ -297,3 +358,32 @@ python3 -m pytest -q           # the same suite through the wrapper in tests/py/
 The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if
 `tests/mock.ts` says it is missing. Start it with `startMock(args)` and stop it in the test's
 `after()`; `--engine` picks the personality (`llama`, `halogen`, `deepseek`, `anthropic`).
+
+To check the Anthropic path by hand against the mock, warm a prefix and replay it with one message
+appended, the way the summary request does:
+
+```sh
+cd tests/mock_llm && python3 -m mock_llm --port 8899 --engine anthropic --model claude-haiku-5-5 &
+curl -s localhost:8899/v1/messages -H 'content-type: application/json' -d '{
+  "model":"claude-haiku-5-5","max_tokens":8192,"stream":true,
+  "system":[{"type":"text","text":"You are a coding agent.","cache_control":{"type":"ephemeral"}}],
+  "messages":[{"role":"user","content":[{"type":"text","text":"Count the lines in a.txt.","cache_control":{"type":"ephemeral"}}]}]}' > /dev/null
+curl -s localhost:8899/v1/messages -H 'content-type: application/json' -d '{
+  "model":"claude-haiku-5-5","max_tokens":8192,"stream":true,
+  "system":[{"type":"text","text":"You are a coding agent.","cache_control":{"type":"ephemeral"}}],
+  "messages":[{"role":"user","content":[{"type":"text","text":"Count the lines in a.txt.","cache_control":{"type":"ephemeral"}}]},
+             {"role":"assistant","content":[{"type":"text","text":"2 lines"}]},
+             {"role":"user","content":"Summarize the above."}]}' > /dev/null
+curl -s localhost:8899/__mock/requests | python3 -c 'import json,sys
+for r in json.load(sys.stdin)[-2:]: print(r["cache"])'
+kill %1
+```
+
+The second request reports `cachedTokens` equal to what the first wrote and `createdTokens` 0, the
+same split as the recorded samples. Note the mock renders `max_tokens` as part of the prompt, so a
+summary request with a *different* cap reads nothing back; real Anthropic keys the cache on the
+prompt prefix and not on `max_tokens`. The tests keep the cap equal to the captured value so the
+settings segment is unchanged.
+
+Against the real service, `/hot-compact status` after a compaction shows the reuse; the check that
+nothing diverged is the `encoder checks` line, which should read `N matched, 0 differed`.

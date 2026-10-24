@@ -481,9 +481,9 @@ describe("falls back to pi's compaction", () => {
 			return { ...c, model: { ...c.model, provider: "p2" } };
 		}));
 	it("for another API", () =>
-		fallsBack(/not openai-completions/, (h, c) => {
+		fallsBack(/API openai-responses is not openai-completions or anthropic-messages/, (h, c) => {
 			captureTurn(h, c);
-			return { ...c, model: { ...c.model, api: "anthropic-messages" } };
+			return { ...c, model: { ...c.model, api: "openai-responses" } };
 		}));
 	it("without room for the summary", () =>
 		fallsBack(/no room/, (h, c) => (captureTurn(h, c), c), compactEvent({ preparation: { tokensBefore: 90_000 } })));
@@ -1087,7 +1087,7 @@ describe("/hot-compact", () => {
 	it("status is the default, with the captured request and settings", async () => {
 		for (const args of ["", "status", "  status  "]) {
 			const out = await run(args);
-			assert.match(out, /captured request: m1, 2 messages, 1 since/);
+			assert.match(out, /captured request: m1 on openai-completions, 2 messages, 1 since/);
 			assert.match(out, /pi-hot-compact for p1\/m1: enabled, reasoning inherit, max_tokens 16384, min_tokens 12288, drop_retried_failures true/);
 			assert.match(out, /this session: no compactions yet/);
 		}

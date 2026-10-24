@@ -61,17 +61,21 @@ export interface SummaryOutcome {
 }
 
 /**
- * POST the body and read the SSE stream to the end. Throws on HTTP or stream errors, and
- * when nothing arrives for `idleMs` (0: no limit), as pi's own requests do.
+ * POST the body and hand every SSE `data:` payload to `onData`, which returns true to stop
+ * reading. Throws on an HTTP error, and when nothing arrives for `idleMs` (0: no limit), as
+ * pi's own requests do. Returns the elapsed milliseconds. The idle timer is reset by the
+ * response and by each chunk, not by the events: a server that sends bytes we ignore still
+ * holds the connection open, and so does the request.
  */
-export async function streamSummary(
+export async function streamSse(
 	url: string,
 	headers: Record<string, string>,
 	body: any,
-	signal?: AbortSignal,
-	fetchImpl: typeof fetch = fetch,
-	idleMs = 0,
-): Promise<SummaryOutcome> {
+	signal: AbortSignal | undefined,
+	fetchImpl: typeof fetch,
+	idleMs: number,
+	onData: (data: string) => boolean,
+): Promise<number> {
 	const started = Date.now();
 	const idle = new AbortController();
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -82,51 +86,37 @@ export async function streamSummary(
 	};
 	touch();
 	try {
-		return await readSummary(url, headers, body, signal ? AbortSignal.any([signal, idle.signal]) : idle.signal, fetchImpl, touch, started);
+		await readSse(url, headers, body, signal ? AbortSignal.any([signal, idle.signal]) : idle.signal, fetchImpl, touch, onData);
 	} catch (error) {
 		throw idle.signal.aborted && !signal?.aborted ? idle.signal.reason : error;
 	} finally {
 		clearTimeout(timer);
 	}
+	return Date.now() - started;
 }
 
-async function readSummary(
+async function readSse(
 	url: string,
 	headers: Record<string, string>,
 	body: any,
 	signal: AbortSignal,
 	fetchImpl: typeof fetch,
 	touch: () => void,
-	started: number,
-): Promise<SummaryOutcome> {
+	onData: (data: string) => boolean,
+): Promise<void> {
 	const res = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal });
 	touch();
 	if (!res.ok || !res.body) {
 		const text = await res.text().catch(() => "");
 		throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
 	}
-	const out: SummaryOutcome = { text: "", reasoningChars: 0, toolCalls: false, ms: 0 };
 	const reader = res.body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
 	const handle = (line: string): boolean => {
 		if (!line.startsWith("data:")) return false;
 		const data = line.slice(5).trim();
-		if (data === "[DONE]") return true;
-		if (data.length === 0) return false;
-		const chunk = JSON.parse(data);
-		if (chunk.error) throw new Error(`stream error: ${JSON.stringify(chunk.error).slice(0, 300)}`);
-		const choice = chunk.choices?.[0];
-		const delta = choice?.delta ?? {};
-		if (typeof delta.content === "string") out.text += delta.content;
-		for (const field of ["reasoning_content", "reasoning", "reasoning_text"]) {
-			if (typeof delta[field] === "string") out.reasoningChars += delta[field].length;
-		}
-		if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) out.toolCalls = true;
-		if (choice?.finish_reason) out.finishReason = choice.finish_reason;
-		if (chunk.usage) out.usage = chunk.usage;
-		if (chunk.timings) out.timings = chunk.timings;
-		return false;
+		return data.length > 0 && onData(data);
 	};
 	let done = false;
 	while (!done) {
@@ -143,7 +133,37 @@ async function readSummary(
 	}
 	if (!done && buffer.length > 0) handle(buffer.trim());
 	await reader.cancel().catch(() => undefined);
-	out.ms = Date.now() - started;
+}
+
+/**
+ * POST the body and read the SSE stream to the end. Throws on HTTP or stream errors, and
+ * when nothing arrives for `idleMs` (0: no limit), as pi's own requests do.
+ */
+export async function streamSummary(
+	url: string,
+	headers: Record<string, string>,
+	body: any,
+	signal?: AbortSignal,
+	fetchImpl: typeof fetch = fetch,
+	idleMs = 0,
+): Promise<SummaryOutcome> {
+	const out: SummaryOutcome = { text: "", reasoningChars: 0, toolCalls: false, ms: 0 };
+	out.ms = await streamSse(url, headers, body, signal, fetchImpl, idleMs, (data) => {
+		if (data === "[DONE]") return true;
+		const chunk = JSON.parse(data);
+		if (chunk.error) throw new Error(`stream error: ${JSON.stringify(chunk.error).slice(0, 300)}`);
+		const choice = chunk.choices?.[0];
+		const delta = choice?.delta ?? {};
+		if (typeof delta.content === "string") out.text += delta.content;
+		for (const field of ["reasoning_content", "reasoning", "reasoning_text"]) {
+			if (typeof delta[field] === "string") out.reasoningChars += delta[field].length;
+		}
+		if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) out.toolCalls = true;
+		if (choice?.finish_reason) out.finishReason = choice.finish_reason;
+		if (chunk.usage) out.usage = chunk.usage;
+		if (chunk.timings) out.timings = chunk.timings;
+		return false;
+	});
 	return out;
 }
 

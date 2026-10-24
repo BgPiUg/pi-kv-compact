@@ -14,6 +14,15 @@ import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
+import {
+	anthropicCachedTokens,
+	anthropicMessagesUrl,
+	anthropicStopProblem,
+	buildAnthropicSummaryBody,
+	encodeAnthropicMessages,
+	streamAnthropicSummary,
+	toAnthropicUsage,
+} from "./anthropic.ts";
 import { encodeMessages, type EncodeOptions, Unencodable } from "./encode.ts";
 import { globMatch, type ModelSettings, PROFILES } from "./profiles.ts";
 import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary, type SummaryOutcome } from "./request.ts";
@@ -178,6 +187,17 @@ function collectFiles(preparation: any, branchEntries: any[]): { readFiles: stri
 	return fileLists(read, modified);
 }
 
+/** Remove every `cache_control` from a captured message list: pi moves its breakpoint each turn. */
+function stripCacheControl(value: any): any {
+	if (Array.isArray(value)) return value.map(stripCacheControl);
+	if (value && typeof value === "object") {
+		const { cache_control: _cache, ...rest } = value;
+		for (const [k, v] of Object.entries(rest)) (rest as any)[k] = stripCacheControl(v);
+		return rest;
+	}
+	return value;
+}
+
 /** pi Usage from an OpenAI-style usage block, priced with the model's per-million costs. */
 function toUsage(outcome: any, cached: number, model: any): any {
 	const prompt = outcome.usage?.prompt_tokens ?? 0;
@@ -204,15 +224,23 @@ function toUsage(outcome: any, cached: number, model: any): any {
  * runs measured so far; the reasoning is the unknown half of `max_tokens`, which is why the two
  * are recorded separately.
  */
-export function splitOutput(outcome: SummaryOutcome): {
+export function splitOutput(
+	outcome: SummaryOutcome,
+	api: "openai-completions" | "anthropic-messages" = "openai-completions",
+): {
 	summaryTokens?: number;
 	reasoningTokens?: number;
 	reasoningChars: number;
 	/** How the reasoning is measured, for `state.last` and the status line. */
 	reasoningLabel: string;
 } {
-	const completion = typeof outcome.usage?.completion_tokens === "number" ? outcome.usage.completion_tokens : undefined;
-	const reported = outcome.usage?.completion_tokens_details?.reasoning_tokens;
+	// The two APIs name the same pair apart: `completion_tokens` with
+	// `completion_tokens_details.reasoning_tokens`, and `output_tokens` with
+	// `output_tokens_details.thinking_tokens`.
+	const anthropic = api === "anthropic-messages";
+	const total = anthropic ? outcome.usage?.output_tokens : outcome.usage?.completion_tokens;
+	const completion = typeof total === "number" ? total : undefined;
+	const reported = anthropic ? outcome.usage?.output_tokens_details?.thinking_tokens : outcome.usage?.completion_tokens_details?.reasoning_tokens;
 	const reasoningTokens = typeof reported === "number" ? reported : undefined;
 	const reasoningChars = outcome.reasoningChars ?? 0;
 	// The summary is the total less the reasoning; with no reasoning at all the whole output is it.
@@ -249,6 +277,8 @@ export const state = {
 	payload: undefined as any,
 	/** The provider the payload went to: a model id alone does not say which server. */
 	provider: undefined as string | undefined,
+	/** The API the payload was sent to, which picks the encoder and the reader. */
+	api: undefined as string | undefined,
 	/** The session the payload belongs to; another session in this process (a subagent) is not ours. */
 	sessionId: undefined as string | undefined,
 	/** The headers of the request `payload` was sent with. */
@@ -265,6 +295,7 @@ export const state = {
 function forgetRequest(): void {
 	state.payload = undefined;
 	state.provider = undefined;
+	state.api = undefined;
 	state.sessionId = undefined;
 	state.headers = {};
 	state.pendingHeaders = {};
@@ -282,7 +313,21 @@ function isAgentPayload(payload: any): boolean {
 	if (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0) return false;
 	const first = payload.messages[0];
 	const text = typeof first?.content === "string" ? first.content : "";
-	return !text.startsWith(PI_SUMMARIZER_SYSTEM);
+	if (text.startsWith(PI_SUMMARIZER_SYSTEM)) return false;
+	// Anthropic carries the prompt in the top-level `system` field, so a pi summarization
+	// request on that API shows up there and not in messages[0].
+	const system = payload.system;
+	const systemText =
+		typeof system === "string" ? system : Array.isArray(system) ? system.map((block: any) => block?.text ?? "").join("") : "";
+	return !systemText.startsWith(PI_SUMMARIZER_SYSTEM);
+}
+
+/** The encoder for this extension's own messages, on the path the captured payload is on. */
+function encodeSince(ctx: any, api: string | undefined): any[] {
+	const messages = convertToLlm(state.since);
+	return api === "anthropic-messages"
+		? encodeAnthropicMessages(messages, { images: imagesSent(ctx), allowEmptySignature: compatFlag(ctx?.model, "allowEmptySignature") })
+		: encodeMessages(messages, encoderOptions(ctx));
 }
 
 /**
@@ -291,9 +336,14 @@ function isAgentPayload(payload: any): boolean {
  * reported once so encoder drift does not go unnoticed.
  */
 function checkEncoding(ctx: any, previous: any, next: any): void {
+	const anthropic = state.api === "anthropic-messages";
+	// Mid-conversation effort markers and native tool changes are inserted into the transcript
+	// at positions this extension cannot know from the capture; the hot path falls back on those
+	// flags, so there is nothing to compare.
+	if (anthropic && (compatFlag(ctx?.model, "supportsMidConvoEffort") || compatFlag(ctx?.model, "supportsMidConvoToolChanges"))) return;
 	let encoded: any[];
 	try {
-		encoded = encodeMessages(convertToLlm(state.since), encoderOptions(ctx));
+		encoded = encodeSince(ctx, state.api);
 	} catch (error) {
 		if (error instanceof Unencodable) {
 			state.checks.unencodable++;
@@ -305,9 +355,9 @@ function checkEncoding(ctx: any, previous: any, next: any): void {
 	const at = previous.messages.length;
 	const samePrefix =
 		next.messages.length >= at + encoded.length &&
-		JSON.stringify(next.messages[at - 1]) === JSON.stringify(previous.messages[at - 1]);
+		JSON.stringify(stripCacheControl(previous.messages[at - 1])) === JSON.stringify(stripCacheControl(next.messages[at - 1]));
 	if (!samePrefix) return; // pi rewrote earlier context (context edits); nothing to compare
-	const actual = next.messages.slice(at, at + encoded.length);
+	const actual = anthropic ? stripCacheControl(next.messages.slice(at, at + encoded.length)) : next.messages.slice(at, at + encoded.length);
 	if (JSON.stringify(actual) === JSON.stringify(encoded)) {
 		state.checks.ok++;
 		return;
@@ -406,19 +456,42 @@ const PER_MESSAGE_HEADERS = new Set(["content-length", "host", "connection", "ke
  * its credentials, then the model's freshly resolved ones, which win (a provider may
  * authenticate with its own `Authorization` header). Names are lower-cased so a captured
  * `Content-Length` cannot survive as a duplicate.
+ *
+ * `keyHeader` and `keyFormat` carry the API's dialect: OpenAI-compatible servers take the key
+ * as `Authorization: Bearer`, Anthropic takes it as a bare `x-api-key`. Either way the
+ * captured copy of both names is dropped, since a captured credential may be the expired one.
  */
-export function summaryHeaders(captured: Record<string, string | null>, auth: any): Record<string, string> {
+export function summaryHeaders(
+	captured: Record<string, string | null>,
+	auth: any,
+	keyHeader = "authorization",
+	keyFormat: (key: string) => string = (key) => `Bearer ${key}`,
+): Record<string, string> {
 	const headers: Record<string, string> = { "content-type": "application/json" };
-	if (auth.apiKey) headers.authorization = `Bearer ${auth.apiKey}`;
+	if (auth.apiKey) headers[keyHeader] = keyFormat(auth.apiKey);
 	for (const [source, fresh] of [[captured, false], [auth.headers ?? {}, true]] as const) {
 		for (const [k, v] of Object.entries(source)) {
 			const name = k.toLowerCase();
-			if (!fresh && name === "authorization") continue; // possibly expired: only the fresh one counts
+			// Possibly expired: only the freshly resolved credential counts.
+			if (!fresh && (name === "authorization" || name === keyHeader)) continue;
 			if (v === null || v === undefined) delete headers[name];
 			else headers[name] = String(v);
 		}
 	}
 	for (const name of PER_MESSAGE_HEADERS) delete headers[name];
+	return headers;
+}
+
+/**
+ * The Anthropic headers: the key as a bare `x-api-key`, the two fields the Anthropic SDK puts
+ * on every request, and whatever version and betas pi captured, which win because they are the
+ * ones the cached prefix was written under.
+ */
+export function anthropicSummaryHeaders(captured: Record<string, string | null>, auth: any): Record<string, string> {
+	const headers = summaryHeaders(captured, auth, "x-api-key", (key) => key);
+	if (!("accept" in headers)) headers.accept = "application/json";
+	if (!("anthropic-version" in headers)) headers["anthropic-version"] = "2023-06-01";
+	headers["anthropic-dangerous-direct-browser-access"] = "true";
 	return headers;
 }
 
@@ -431,6 +504,19 @@ const UNSUPPORTED_COMPAT = [
 	"requiresThinkingAsText",
 	"requiresAssistantAfterToolResult",
 	"requiresToolResultName",
+];
+
+/**
+ * The Anthropic equivalents. Each of these makes pi put something in the transcript that this
+ * extension cannot place back where pi puts it: `supportsMidConvoEffort` inserts a
+ * `{role: "system", output_config: {effort}}` marker before every assistant turn and one for
+ * the live level at the end; the other two carry native `tool_addition` / `tool_removal`
+ * blocks. `allowEmptySignature` is not here because `encodeAnthropicMessages` reproduces it.
+ */
+const ANTHROPIC_UNSUPPORTED_COMPAT = [
+	"supportsMidConvoEffort",
+	"supportsMidConvoSystemMessages",
+	"supportsMidConvoToolChanges",
 ];
 
 /**
@@ -479,6 +565,65 @@ export function idleTimeoutMs(cwd: string): number {
 	return value > 2_147_483_647 ? 0 : Math.floor(value);
 }
 
+/** Why an OpenAI-completions stream is not a usable summary, or undefined when it is. */
+function openaiStopProblem(outcome: SummaryOutcome, maxTokens: number): string | undefined {
+	if (outcome.toolCalls) return "the summary called a tool";
+	if (outcome.finishReason === "length") return `the summary hit the max_tokens cap (${fmt(maxTokens)})`;
+	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
+	if (!outcome.finishReason) return "the summary stream ended without a finish_reason";
+	// pi-ai's mapStopReason takes "stop" and "end" as a normal stop.
+	if (outcome.finishReason !== "stop" && outcome.finishReason !== "end") return `the summary stopped with finish_reason ${outcome.finishReason}`;
+	if (outcome.text.trim().length === 0) return "the summary came back empty";
+	return undefined;
+}
+
+/**
+ * Everything the two supported APIs differ on, in one table, so the flow above is written once.
+ * `promptTokens` is the whole prompt as the server priced it: `prompt_tokens` on the OpenAI
+ * side, and the three input fields summed here, since Anthropic reports the uncached part,
+ * the part read from the cache and the part written to it separately.
+ */
+interface HotPath {
+	headers(captured: Record<string, string | null>, auth: any): Record<string, string>;
+	url(base: string): string;
+	body(payload: any, appended: any[], instruction: string, opts: { maxTokens: number; reasoning: ReasoningMode; llamaCpp: boolean }): any;
+	stream(url: string, headers: Record<string, string>, body: any, signal: AbortSignal | undefined, fetchImpl: typeof fetch, idleMs: number): Promise<SummaryOutcome>;
+	stopProblem(outcome: SummaryOutcome, maxTokens: number): string | undefined;
+	cached(outcome: SummaryOutcome): number;
+	promptTokens(outcome: SummaryOutcome): number;
+	completionTokens(outcome: SummaryOutcome): number | undefined;
+	/** Tokens written to the prompt cache this request. Only Anthropic reports it; 0 elsewhere. */
+	createdTokens(outcome: SummaryOutcome): number;
+	usage(outcome: SummaryOutcome, cached: number, model: any): any;
+}
+
+const openaiPath: HotPath = {
+	headers: (captured, auth) => summaryHeaders(captured, auth),
+	url: (base) => `${base}/chat/completions`,
+	body: (payload, appended, instruction, opts) => buildSummaryBody(payload, appended, instruction, opts),
+	stream: (url, headers, body, signal, fetchImpl, idleMs) => streamSummary(url, headers, body, signal, fetchImpl, idleMs),
+	stopProblem: openaiStopProblem,
+	cached: (outcome) => cachedTokens(outcome),
+	promptTokens: (outcome) => outcome.usage?.prompt_tokens ?? 0,
+	completionTokens: (outcome) => outcome.usage?.completion_tokens,
+	createdTokens: () => 0,
+	usage: (outcome, cached, model) => toUsage(outcome, cached, model),
+};
+
+const anthropicPath: HotPath = {
+	headers: (captured, auth) => anthropicSummaryHeaders(captured, auth),
+	url: (base) => anthropicMessagesUrl(base),
+	body: (payload, appended, instruction, opts) => buildAnthropicSummaryBody(payload, appended, instruction, { maxTokens: opts.maxTokens }),
+	stream: (url, headers, body, signal, fetchImpl, idleMs) => streamAnthropicSummary(url, headers, body, signal, fetchImpl, idleMs),
+	stopProblem: anthropicStopProblem,
+	cached: (outcome) => anthropicCachedTokens(outcome),
+	promptTokens: (outcome) =>
+		(outcome.usage?.input_tokens ?? 0) + (outcome.usage?.cache_read_input_tokens ?? 0) + (outcome.usage?.cache_creation_input_tokens ?? 0),
+	completionTokens: (outcome) => outcome.usage?.output_tokens,
+	createdTokens: (outcome) => outcome.usage?.cache_creation_input_tokens ?? 0,
+	usage: (outcome, _cached, model) => toAnthropicUsage(outcome, model),
+};
+
 /** The hot path; any error it did not expect falls back to pi's compaction too. */
 export async function hotCompact(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch = fetch): Promise<any> {
 	try {
@@ -495,10 +640,18 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	const payload = state.payload;
 	if (!payload) return fallBack(ctx, "no request captured in this process");
 	const model = ctx.model;
-	if (model?.api !== "openai-completions") return fallBack(ctx, `API ${model?.api} is not openai-completions`);
+	const api = model?.api;
+	if (api !== "openai-completions" && api !== "anthropic-messages") {
+		return fallBack(ctx, `API ${api} is not openai-completions or anthropic-messages`);
+	}
+	if (api === "anthropic-messages" && settings.reasoning === "off") {
+		// Switching thinking off here would rewrite the captured `thinking` block, and the cache is
+		// keyed on the whole rendered prompt, so the reuse this path exists for would be gone.
+		return fallBack(ctx, 'reasoning "off" is not implemented for anthropic-messages');
+	}
 	const sessionId = sessionOf(ctx);
 	if (state.sessionId && sessionId && state.sessionId !== sessionId) return fallBack(ctx, "the captured request is another session's");
-	const compat = UNSUPPORTED_COMPAT.filter((flag) => compatFlag(model, flag));
+	const compat = (api === "anthropic-messages" ? ANTHROPIC_UNSUPPORTED_COMPAT : UNSUPPORTED_COMPAT).filter((flag) => compatFlag(model, flag));
 	if (compat.length > 0) return fallBack(ctx, `compat ${compat.join(", ")} is not reproduced`);
 	if (payload.model !== model.id || (state.provider && state.provider !== model.provider)) {
 		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
@@ -525,7 +678,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 
 	let appended: any[];
 	try {
-		appended = encodeMessages(convertToLlm(state.since), encoderOptions(ctx));
+		appended = encodeSince(ctx, api);
 	} catch (error) {
 		if (error instanceof Unencodable) return fallBack(ctx, `cannot encode ${error.message}`);
 		throw error;
@@ -534,60 +687,63 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 	if (!auth?.ok) return fallBack(ctx, "no credentials for the model");
-	const headers = summaryHeaders(state.headers, auth);
+	// Claude Code's OAuth token is paired with the tool-name rewrite pi-ai applies to it
+	// (`toClaudeCodeName`); a raw replay under that key would carry the wrong tool names.
+	if (typeof auth.apiKey === "string" && auth.apiKey.includes("sk-ant-oat")) {
+		return fallBack(ctx, "an OAuth key renames the tool names on replay");
+	}
+	const path = api === "anthropic-messages" ? anthropicPath : openaiPath;
 	const base = (auth.baseUrl ?? model.baseUrl).replace(/\/+$/, "");
-	const url = `${base}/chat/completions`;
+	const headers = path.headers(state.headers, auth);
 	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
 	const server = settings.reasoning === "off" ? await probeLlamaCpp(base, model.id, headers, fetchImpl, event.signal) : undefined;
-	const llamaCpp = server?.value ?? false;
-	const body = buildSummaryBody(payload, appended, instruction, { ...settings, maxTokens, llamaCpp });
+	const body = path.body(payload, appended, instruction, { maxTokens, reasoning: settings.reasoning, llamaCpp: server?.value ?? false });
 
 	let outcome;
 	try {
-		outcome = await streamSummary(url, headers, body, event.signal, fetchImpl, idleTimeoutMs(ctx.cwd ?? process.cwd()));
+		outcome = await path.stream(path.url(base), headers, body, event.signal, fetchImpl, idleTimeoutMs(ctx.cwd ?? process.cwd()));
 	} catch (error) {
 		if (event.signal?.aborted) return undefined; // pi reports the abort itself
 		return fallBack(ctx, `summary request failed (${error instanceof Error ? error.message : String(error)})`);
 	}
-	if (outcome.toolCalls) return fallBack(ctx, "the summary called a tool");
-	if (outcome.finishReason === "length") return fallBack(ctx, `the summary hit the max_tokens cap (${fmt(maxTokens)})`);
-	// pi-ai rejects a stream without a finish reason; a cut-off summary must not replace the history.
-	if (!outcome.finishReason) return fallBack(ctx, "the summary stream ended without a finish_reason");
-	// pi-ai's mapStopReason takes "stop" and "end" as a normal stop.
-	if (outcome.finishReason !== "stop" && outcome.finishReason !== "end") return fallBack(ctx, `the summary stopped with finish_reason ${outcome.finishReason}`);
+	const problem = path.stopProblem(outcome, maxTokens);
+	if (problem) return fallBack(ctx, problem);
 	const text = outcome.text.trim();
-	if (text.length === 0) return fallBack(ctx, "the summary came back empty");
 
 	const files = collectFiles(prep, event.branchEntries);
-	const cached = cachedTokens(outcome);
-	const prompt = outcome.usage?.prompt_tokens ?? 0;
+	const cached = path.cached(outcome);
+	const prompt = path.promptTokens(outcome);
 	const pct = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
-	const split = splitOutput(outcome);
-	const summary = split.summaryTokens !== undefined ? `${split.summaryTokens}-token summary` : `${outcome.usage?.completion_tokens ?? 0}-token output`;
+	const split = splitOutput(outcome, api);
+	const summary = split.summaryTokens !== undefined ? `${split.summaryTokens}-token summary` : `${path.completionTokens(outcome) ?? 0}-token output`;
+	// Anthropic charges a cache write above the input rate, so a miss is worth seeing: on this API
+	// the created tokens are part of the prompt total and would otherwise only show up there.
+	const wrote = path.createdTokens(outcome);
 	state.last =
 		`${prep.tokensBefore} tokens → ${summary} + ${split.reasoningLabel}; ` +
-		`reused ${cached} of ${prompt} prompt tokens (${pct}%) in ${(outcome.ms / 1000).toFixed(1)} s`;
+		`reused ${cached} of ${prompt} prompt tokens (${pct}%)${wrote > 0 ? `, wrote ${wrote} to the cache` : ""} in ${(outcome.ms / 1000).toFixed(1)} s`;
 	notify(ctx, state.last);
 	return {
 		compaction: {
 			summary: text + formatFileOperations(files.readFiles, files.modifiedFiles),
 			firstKeptEntryId: prep.firstKeptEntryId,
 			tokensBefore: prep.tokensBefore,
-			usage: toUsage(outcome, cached, model),
+			usage: path.usage(outcome, cached, model),
 			details: {
 				...files,
 				hotCompact: {
 					model: model.id,
 					promptTokens: prompt,
 					cachedTokens: cached,
-					completionTokens: outcome.usage?.completion_tokens,
+					completionTokens: path.completionTokens(outcome),
+					...(api === "anthropic-messages" ? { cacheCreationTokens: outcome.usage?.cache_creation_input_tokens ?? 0 } : {}),
 					summaryTokens: split.summaryTokens,
 					reasoningTokens: split.reasoningTokens,
 					reasoningChars: split.reasoningChars,
 					maxTokens,
 					ms: outcome.ms,
 					reasoning: settings.reasoning,
-					...(server ? { llamaCpp, llamaCppReason: server.reason } : {}),
+					...(server ? { llamaCpp: server.value, llamaCppReason: server.reason } : {}),
 					dropRetriedFailures: settings.dropRetriedFailures,
 					encoderChecks: { ...state.checks },
 				},
@@ -619,7 +775,7 @@ function status(ctx: any): string {
 			].join(", "),
 		...(s.profile ? [`profile ${s.profile.match}: ${s.profile.note}`] : []),
 		...describeCap(s, ctx.model, ctx.getContextUsage?.()),
-		`captured request: ${state.payload ? `${state.payload.model}, ${state.payload.messages.length} messages, ${state.since.length} since` : "none"}`,
+		`captured request: ${state.payload ? `${state.payload.model} on ${state.api}, ${state.payload.messages.length} messages, ${state.since.length} since` : "none"}`,
 		`encoder checks: ${c.ok} matched, ${c.mismatched} differed, ${c.unencodable} skipped${c.firstMismatch ? `\nfirst difference: ${c.firstMismatch}` : ""}`,
 		`last compaction in this process: ${state.last ?? "none"}`,
 		...sessionStats(entries),
@@ -676,6 +832,7 @@ export default function piHotCompact(pi: any): void {
 		}
 		state.payload = payload;
 		state.provider = ctx?.model?.provider;
+		state.api = ctx?.model?.api;
 		state.sessionId = sessionOf(ctx);
 		state.headers = headers;
 		state.since = [];

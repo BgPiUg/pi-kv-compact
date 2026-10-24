@@ -40,6 +40,17 @@ export const PROFILES: Profile[] = [
 			"past 16,384 tokens and the others took 2.8K–5.5K tokens and 6–12 min.",
 	},
 	{
+		match: "*claude-*",
+		reasoning: "inherit",
+		note:
+			"Anthropic's prompt cache (2026-10-24): the cached prefix is keyed on the whole rendered " +
+			"prompt, so `thinking`, `tools` and `tool_choice` have to come back exactly as pi sent them " +
+			"and only `max_tokens` is replaced. The cache lives 5 minutes (an hour where pi sends " +
+			"`cacheRetention: \"long\"`), which is why the summary is sent right after a turn rather " +
+			"than from a later process. Reasoning stays as pi sent it: there is no way to turn thinking " +
+			"off here without rewriting that prefix, so `reasoning: \"off\"` falls back.",
+	},
+	{
 		match: "*deepseek*",
 		reasoning: "inherit",
 		note:
