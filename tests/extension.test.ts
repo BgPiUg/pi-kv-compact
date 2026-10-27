@@ -355,6 +355,28 @@ describe("hot compaction", () => {
 		assert.equal(refused, 2);
 	});
 
+	it("does not remember a transient HTTP error", async () => {
+		for (const status of [401, 408, 429, 500, 502]) {
+			resetState();
+			let calls = 0;
+			const impl = (async () => {
+				calls++;
+				if (calls === 1) return new Response("boom", { status });
+				return Response.json({ data: [{ id: "m1", owned_by: "llamacpp" }] });
+			}) as unknown as typeof fetch;
+			assert.deepEqual(await probeLlamaCpp("http://s/v1", "m1", {}, impl), {
+				value: false,
+				reason: `the model list answered HTTP ${status}`,
+			});
+			assert.deepEqual(
+				await probeLlamaCpp("http://s/v1", "m1", {}, impl),
+				{ value: true, reason: 'the model is owned_by "llamacpp"' },
+				`HTTP ${status} must be asked again`,
+			);
+			assert.equal(calls, 2, `HTTP ${status} must be asked again`);
+		}
+	});
+
 	it("asks to leave out retried call mistakes but keep real failures, unless turned off", async () => {
 		assert.match(RETRIED_FAILURES, /Record only the call that worked/);
 		assert.match(RETRIED_FAILURES, /failing tests or builds, timeouts and hangs/);

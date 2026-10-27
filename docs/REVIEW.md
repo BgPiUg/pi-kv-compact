@@ -1,41 +1,9 @@
 # Review — `pi-hot-compact`
 
 Reviewed against pi 1.4.0 (`@earendil-works/pi-coding-agent` 1.4.0 and the bundled
-`@earendil-works/pi-ai` 1.4.0). `npm test` → **238 pass, 0 fail**.
+`@earendil-works/pi-ai` 1.4.0). `npm test` → **250 pass, 0 fail**.
 
-No High or Medium issues. One Low code finding; the two README gaps are fixed.
-
----
-
-## Findings
-
-### `probeLlamaCpp` caches transient HTTP failures as a permanent “not llama.cpp”
-
-`extensions/index.ts:490-515` caches `answer(false, ...)` for any `!response.ok` — including 401,
-429, 500, 502 — and for a non-JSON body. `:487-488` returns the cached object; only the 5 s
-timeout and network errors are handled as deliberate tradeoffs (`:498-502`).
-
-Reproduced: the first `/models` returns 500, the second would return a valid llama.cpp list; the
-second probe returns the cached false and never calls fetch:
-
-```
-first:  { value: false, reason: 'the model list answered HTTP 500' }
-second: { value: false, reason: 'the model list answered HTTP 500' }
-fetch calls: 1
-```
-
-The impact is limited to the `reasoning: "off"` path (`index.ts:773`) and the llama.cpp
-`chat_template_kwargs.enable_thinking: false` workaround. A transient 500/401 at the first
-compaction disables it for the rest of the session (`resetState` clears the map at
-`session_start`). The summary still succeeds, but templates that need `enable_thinking: false`
-(the Spark profile) may keep reasoning; a summary can then run past `max_tokens` and fall back.
-
-The 5 s timeout is cached deliberately. An HTTP error is not evidence that the server is not
-llama.cpp, so it should not be cached the same way.
-
-Fix: don't cache 5xx/408/429 (cache 2xx, and optionally 404), or add a short TTL.
-
----
+No High or Medium issues and no open code findings; the two README gaps are fixed.
 
 ## Documentation
 
@@ -67,5 +35,4 @@ Fix: don't cache 5xx/408/429 (cache 2xx, and optionally 404), or add a short TTL
 
 ## Bottom line
 
-No High or Medium issues. One Low code finding remains open: HTTP-error caching in
-`probeLlamaCpp`. No new security issues were found.
+No High or Medium issues. No open code findings. No new security issues were found.

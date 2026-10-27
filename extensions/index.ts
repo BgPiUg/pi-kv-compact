@@ -495,7 +495,12 @@ export async function probeLlamaCpp(
 		return { value: false, reason: `the model list failed (${error instanceof Error ? error.message : String(error)})` };
 	}
 	try {
-		if (!response.ok) return answer(false, `the model list answered HTTP ${response.status}`);
+		if (!response.ok) {
+			const result = { value: false, reason: `the model list answered HTTP ${response.status}` };
+			// A missing endpoint is stable; an auth, rate-limit or server error may clear up, so ask
+			// again on the next compaction instead of remembering it for the session.
+			return response.status === 404 ? answer(result.value, result.reason) : result;
+		}
 		const list = (await response.json())?.data;
 		if (!Array.isArray(list)) return answer(false, "the model list has no data array");
 		const entry = list.find((m: any) => m?.id === modelId);
