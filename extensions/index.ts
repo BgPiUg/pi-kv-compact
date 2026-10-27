@@ -572,6 +572,7 @@ const UNSUPPORTED_COMPAT = [
 	"requiresThinkingAsText",
 	"requiresAssistantAfterToolResult",
 	"requiresToolResultName",
+	"supportsOpenAIGrammarTools",
 ];
 
 /**

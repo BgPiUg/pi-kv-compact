@@ -3,54 +3,13 @@
 Reviewed against pi 1.4.0 (`@earendil-works/pi-coding-agent` 1.4.0 and the bundled
 `@earendil-works/pi-ai` 1.4.0). `npm test` → **238 pass, 0 fail**.
 
-No High or Medium issues. Four Low code findings; the two README gaps are fixed.
+No High or Medium issues. Three Low code findings; the two README gaps are fixed.
 
 ---
 
 ## Findings
 
-### 1 (Low) — `supportsOpenAIGrammarTools` is missing from the fallback list
-
-`extensions/index.ts:571-575` lists the compat flags the hot path refuses to reproduce, but
-omits `supportsOpenAIGrammarTools`. `hotCompactOrFail` checks that list (`index.ts:722-723`), so
-a model with the flag on still runs hot, and `extensions/encode.ts:104-109` always writes an
-OpenAI function call:
-
-```json
-{"id":"c1","type":"function","function":{"name":"gen","arguments":"{\"input\":\"hi\"}"}}
-```
-
-pi-ai 1.4.0 writes a custom call for a tool whose `constrainedSampling.type` is `"grammar"` when
-the model's compat allows it:
-
-```json
-{"id":"c1","type":"custom","custom":{"name":"gen","input":"hi"}}
-```
-
-The grammar map is built in `constrained-sampling.js:196-231`; the custom call is written in
-`openai-completions.js:1031-1041`, and the tool definitions are `type:"custom"` at
-`openai-completions.js:1141-1163`. Reproduced with a direct `convertMessages` vs
-`encodeMessages` comparison:
-
-```
-pi messages: ... "tool_calls":[{"id":"c1","type":"custom","custom":{"name":"gen","input":"hi"}}]
-ext messages: ... "tool_calls":[{"id":"c1","type":"function","function":{"name":"gen","arguments":"{\"input\":\"hi\"}"}}]
-```
-
-The divergence matters when a grammar tool call is among the messages after the capture — a
-tool-using turn, which is a common compaction trigger. A strict server rejects the request (400 →
-fallback); a lenient one receives a transcript pi would not have sent, which breaks the
-extension's “never sends something different” rule.
-
-Fix: add `"supportsOpenAIGrammarTools"` to `UNSUPPORTED_COMPAT` (the safe one-line change), or
-reproduce the custom encoding, which needs the tool's grammar/input property. If the fallback is
-added, the README's fallback list (`README.md:328-332`) should name the flag too.
-
-`tests/encode.test.ts:7` cannot catch this: its reference model has no `compat`, so every flag is
-at the default. A case with `{compat:{supportsOpenAIGrammarTools:true}}` and a grammar tool is
-needed.
-
-### 2 (Low) — usage/cost ignores `cost.tiers`, and the OpenAI path ignores cache writes
+### Usage/cost ignores `cost.tiers`, and the OpenAI path ignores cache writes
 
 `extensions/anthropic.ts:269-286` (`toAnthropicUsage`) and `extensions/index.ts:216-230`
 (`toUsage`) price from `model.cost` directly. pi-ai's `calculateCost` first selects the highest
@@ -84,7 +43,7 @@ none, so this part is latent.
 Fix: copy the tier-selection loop into both helpers (or import `calculateCost` if a pi-ai
 dependency is acceptable), and read/subtract `cache_write_tokens` in `toUsage`.
 
-### 3 (Low) — `readSse` leaves the response reader open when `onData` throws
+### `readSse` leaves the response reader open when `onData` throws
 
 `extensions/request.ts:113-135` calls `reader.cancel()` only after the read loop finishes.
 `onData` can throw at `request.ts:153-154` (`JSON.parse` or `chunk.error`) and at
@@ -105,7 +64,7 @@ Fix: wrap the loop in `try { ... } finally { await reader.cancel().catch(() => u
 and add a test whose stream records `cancel()`. The existing tests (`anthropic.test.ts:462,515`)
 use an in-memory `Response` and only assert the rejection.
 
-### 4 (Low) — `probeLlamaCpp` caches transient HTTP failures as a permanent “not llama.cpp”
+### `probeLlamaCpp` caches transient HTTP failures as a permanent “not llama.cpp”
 
 `extensions/index.ts:490-515` caches `answer(false, ...)` for any `!response.ok` — including 401,
 429, 500, 502 — and for a non-JSON body. `:487-488` returns the cached object; only the 5 s
@@ -163,6 +122,6 @@ Fix: don't cache 5xx/408/429 (cache 2xx, and optionally 404), or add a short TTL
 
 ## Bottom line
 
-No High or Medium issues. Four Low code findings remain open: grammar-tool compat, cost-tier /
-cache-write accounting, SSE reader cancellation, and HTTP-error caching in `probeLlamaCpp`. No
-new security issues were found.
+No High or Medium issues. Three Low code findings remain open: cost-tier / cache-write
+accounting, SSE reader cancellation, and HTTP-error caching in `probeLlamaCpp`. No new security
+issues were found.

@@ -695,6 +695,16 @@ describe("falls back to pi's compaction", () => {
 			});
 		}
 	});
+	it("for grammar-tool compat, where pi sends custom tool calls", async () => {
+		const grammar = {
+			...payload(),
+			tools: [{ type: "custom", custom: { name: "gen", format: { type: "grammar" } } }],
+		};
+		await fallsBack(/compat supportsOpenAIGrammarTools is not reproduced/, (h, c) => {
+			captureTurn(h, c, grammar);
+			return { ...c, model: { ...c.model, compat: { supportsOpenAIGrammarTools: true } } };
+		});
+	});
 	it("when the summary is empty", () =>
 		fallsBack(/came back empty/, (h, c) => (captureTurn(h, c), c), compactEvent(), sse([{ choices: [{ delta: { reasoning_content: "hmm" }, finish_reason: "stop" }] }, "[DONE]"])));
 	it("on an error it did not expect", () =>

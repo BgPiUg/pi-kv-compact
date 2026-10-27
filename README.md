@@ -324,7 +324,8 @@ It returns nothing, and pi compacts as usual, when:
 - pi added a system message since the captured request (tools were added or removed, for example by
   an MCP server connecting): the captured request's tools and prompt start no longer apply;
 - the model's `compat` sets a flag that changes the encoding and is not reproduced
-  (`requiresThinkingAsText`, `requiresAssistantAfterToolResult`, `requiresToolResultName`; on
+  (`requiresThinkingAsText`, `requiresAssistantAfterToolResult`, `requiresToolResultName`, and
+  `supportsOpenAIGrammarTools`, which makes pi send `type:"custom"` tool calls; on
   `anthropic-messages`, `supportsMidConvoEffort`, `supportsMidConvoSystemMessages` and
   `supportsMidConvoToolChanges`, each of which puts markers in the transcript that this extension
   cannot place back where pi puts them);
