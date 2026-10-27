@@ -398,8 +398,6 @@ npm test                       # node --test, Node 24 (TypeScript type stripping
 make help                      # the other targets: link to the installed pi, compact-check, clean
 ```
 
-The current review is in [`docs/REVIEW.md`](docs/REVIEW.md).
-
 The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if
 `tests/mock.ts` says it is missing. Start it with `startMock(args)` and stop it in the test's
 `after()`; `--engine` picks the personality (`llama`, `halogen`, `deepseek`, `anthropic`).

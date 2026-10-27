@@ -48,9 +48,8 @@ documents concise: current behavior, current findings, current decisions.
 
 ## Settled decisions
 
-These are deliberate decisions, not open issues. `docs/REVIEW.md` records the current review.
-Don't report them again unless you have new evidence: a test or script that shows the claimed
-failure through pi's real code path.
+These are deliberate decisions, not open issues. Don't report them again unless you have new
+evidence: a test or script that shows the claimed failure through pi's real code path.
 
 - **Timeouts above 2^31 - 1 ms (`idleTimeoutMs`).** They map to 0 (no limit). undici runs delays
   over 1 s on its own timer (`RESOLUTION_MS` in undici's `lib/util/timers.js`), not on a native
