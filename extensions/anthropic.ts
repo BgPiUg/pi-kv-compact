@@ -15,7 +15,7 @@
  * so a compaction right after a turn reads it and only the appended tokens are new.
  */
 
-import { fmt } from "./commands.ts";
+import { costFor, fmt } from "./commands.ts";
 import { sanitize, Unencodable } from "./encode.ts";
 import type { SummaryOutcome } from "./request.ts";
 import { streamSse } from "./request.ts";
@@ -267,7 +267,8 @@ export function anthropicCachedTokens(outcome: SummaryOutcome): number {
 
 /**
  * pi Usage from an Anthropic usage block, priced the way pi-ai's `calculateCost` does: the
- * cache-write rate for the 5-minute writes and twice the input rate for the 1-hour ones.
+ * model's long-context tiers, the cache-write rate for 5-minute writes, and twice the input rate
+ * for 1-hour ones.
  */
 export function toAnthropicUsage(outcome: SummaryOutcome, model: any): any {
 	const usage = outcome.usage ?? {};
@@ -276,15 +277,6 @@ export function toAnthropicUsage(outcome: SummaryOutcome, model: any): any {
 	const cacheRead = usage.cache_read_input_tokens ?? 0;
 	const cacheWrite = usage.cache_creation_input_tokens ?? 0;
 	const longWrite = usage.cache_creation?.ephemeral_1h_input_tokens ?? 0;
-	const shortWrite = Math.max(0, cacheWrite - longWrite);
-	const rates = model?.cost ?? {};
-	const cost = {
-		input: (input * (rates.input ?? 0)) / 1e6,
-		output: (output * (rates.output ?? 0)) / 1e6,
-		cacheRead: (cacheRead * (rates.cacheRead ?? 0)) / 1e6,
-		cacheWrite: ((rates.cacheWrite ?? 0) * shortWrite + (rates.input ?? 0) * 2 * longWrite) / 1e6,
-		total: 0,
-	};
-	cost.total = cost.input + cost.output + cost.cacheRead + cost.cacheWrite;
+	const cost = costFor(model, { input, output, cacheRead, cacheWrite, cacheWrite1h: longWrite });
 	return { input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite, cost };
 }

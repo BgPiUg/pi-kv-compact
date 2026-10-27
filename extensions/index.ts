@@ -14,7 +14,7 @@ import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDir, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, RESULT_ENTRY, resultEntry, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
+import { agentDir, costFor, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, RESULT_ENTRY, resultEntry, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
 import {
 	anthropicCachedTokens,
 	anthropicMessagesUrl,
@@ -212,21 +212,14 @@ function stripCacheControl(value: any): any {
 	return value;
 }
 
-/** pi Usage from an OpenAI-style usage block, priced with the model's per-million costs. */
-function toUsage(outcome: any, cached: number, model: any): any {
+/** pi Usage from an OpenAI-style usage block, priced the way pi-ai's `calculateCost` prices it. */
+export function toUsage(outcome: any, cached: number, model: any): any {
 	const prompt = outcome.usage?.prompt_tokens ?? 0;
 	const output = outcome.usage?.completion_tokens ?? 0;
-	const input = Math.max(0, prompt - cached);
-	const c = model?.cost ?? {};
-	const cost = {
-		input: (input * (c.input ?? 0)) / 1e6,
-		output: (output * (c.output ?? 0)) / 1e6,
-		cacheRead: (cached * (c.cacheRead ?? 0)) / 1e6,
-		cacheWrite: 0,
-		total: 0,
-	};
-	cost.total = cost.input + cost.output + cost.cacheRead;
-	return { input, output, cacheRead: cached, cacheWrite: 0, totalTokens: prompt + output, cost };
+	const cacheWrite = outcome.usage?.prompt_tokens_details?.cache_write_tokens ?? 0;
+	const input = Math.max(0, prompt - cached - cacheWrite);
+	const cost = costFor(model, { input, output, cacheRead: cached, cacheWrite });
+	return { input, output, cacheRead: cached, cacheWrite, totalTokens: prompt + output, cost };
 }
 
 /**

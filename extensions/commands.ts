@@ -78,6 +78,37 @@ const pct = (part: number, whole: number) => (whole > 0 ? `${Math.round((part / 
 const secs = (ms: number) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s` : `${(ms / 1000).toFixed(1)} s`);
 
 /**
+ * Price a usage split the way pi-ai's `calculateCost` does, including the model's
+ * long-context cost tiers and its 1-hour cache writes. The rates are per million tokens.
+ */
+export function costFor(
+	model: any,
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number },
+): { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } {
+	const base = model?.cost ?? {};
+	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+	let rates = base;
+	let matched = -1;
+	for (const tier of base.tiers ?? []) {
+		if (typeof tier?.inputTokensAbove === "number" && inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matched) {
+			rates = tier;
+			matched = tier.inputTokensAbove;
+		}
+	}
+	const longWrite = usage.cacheWrite1h ?? 0;
+	const shortWrite = Math.max(0, usage.cacheWrite - longWrite);
+	const cost = {
+		input: ((rates.input ?? 0) / 1e6) * usage.input,
+		output: ((rates.output ?? 0) / 1e6) * usage.output,
+		cacheRead: ((rates.cacheRead ?? 0) / 1e6) * usage.cacheRead,
+		cacheWrite: ((rates.cacheWrite ?? 0) * shortWrite + (rates.input ?? 0) * 2 * longWrite) / 1e6,
+		total: 0,
+	};
+	cost.total = cost.input + cost.output + cost.cacheRead + cost.cacheWrite;
+	return cost;
+}
+
+/**
  * A cap as it is displayed. `summaryCap` follows the room off a token estimate that can pass the
  * window, and a negative cap is never sent (the hot path falls back on it), so the reports floor it
  * at zero while the room beside it keeps its sign: "0 there, with -524 of room" says both.

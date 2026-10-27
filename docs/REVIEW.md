@@ -3,45 +3,11 @@
 Reviewed against pi 1.4.0 (`@earendil-works/pi-coding-agent` 1.4.0 and the bundled
 `@earendil-works/pi-ai` 1.4.0). `npm test` → **238 pass, 0 fail**.
 
-No High or Medium issues. Three Low code findings; the two README gaps are fixed.
+No High or Medium issues. Two Low code findings; the two README gaps are fixed.
 
 ---
 
 ## Findings
-
-### Usage/cost ignores `cost.tiers`, and the OpenAI path ignores cache writes
-
-`extensions/anthropic.ts:269-286` (`toAnthropicUsage`) and `extensions/index.ts:216-230`
-(`toUsage`) price from `model.cost` directly. pi-ai's `calculateCost` first selects the highest
-`cost.tiers[]` entry whose `inputTokensAbove` is below
-`usage.input + cacheRead + cacheWrite`, then uses that tier's rates (`models.js:672-690`).
-
-The target model `opencode-go/claude-haiku-5-5` has a tier above 100K tokens:
-
-```json
-{"input":0.1,"output":0.5,"cacheRead":0.01,"cacheWrite":0.125,
- "tiers":[{"inputTokensAbove":100000,"input":0.5,"output":2.5,"cacheRead":0.05,"cacheWrite":0.625}]}
-```
-
-A hot summary of a 236K-token session reads about 235K cached tokens, so the tier applies.
-Reproduced with the extension's `toAnthropicUsage` against pi-ai's `calculateCost`:
-
-```
-extension: {"input":0.00008,"output":0.00025,"cacheRead":0.00235,"cacheWrite":0.000025,"total":0.002705}
-pi-ai:     {"input":0.0004,"output":0.00125,"cacheRead":0.01175,"cacheWrite":0.000125,"total":0.013525}
-```
-
-That is about 5× underreported; the cache-read component is the bulk. `totalTokens` is correct;
-the cost split is not. The comment at `anthropic.ts:269` claims `calculateCost` parity.
-
-Secondary, in `toUsage`: it hardcodes `cacheWrite: 0` and `input = prompt - cached`. pi-ai's
-`parseChunkUsage` reads `prompt_tokens_details.cache_write_tokens` and subtracts it from input
-(`openai-completions.js:1171-1195`). For an OpenAI-compatible provider that reports writes, the
-writes are recorded as input at the wrong rate. The measured DeepSeek/llama.cpp targets report
-none, so this part is latent.
-
-Fix: copy the tier-selection loop into both helpers (or import `calculateCost` if a pi-ai
-dependency is acceptable), and read/subtract `cache_write_tokens` in `toUsage`.
 
 ### `readSse` leaves the response reader open when `onData` throws
 
@@ -122,6 +88,5 @@ Fix: don't cache 5xx/408/429 (cache 2xx, and optionally 404), or add a short TTL
 
 ## Bottom line
 
-No High or Medium issues. Three Low code findings remain open: cost-tier / cache-write
-accounting, SSE reader cancellation, and HTTP-error caching in `probeLlamaCpp`. No new security
-issues were found.
+No High or Medium issues. Two Low code findings remain open: SSE reader cancellation and
+HTTP-error caching in `probeLlamaCpp`. No new security issues were found.
