@@ -15,6 +15,13 @@ and the model summarizes the full context it was working in, tool calls and reas
 Everything else stays pi's: when to compact, the cut point, the kept tail (`keepRecentTokens`),
 split turns, the compaction entry. Only the summary request changes.
 
+One thing does differ. Pi's own summary covers only the messages before the cut point, and it
+summarizes a split turn's prefix separately. The hot summary covers the whole conversation,
+including the recent messages pi then keeps word for word after it. Nothing is lost, but those
+messages appear twice after a compaction, and the summary spends some of its tokens on them.
+Summarizing only up to the cut point would mean truncating the replayed request, and the cache
+reuse depends on that request staying as it is.
+
 The summary uses pi's format, with one addition: it leaves out tool calls that were mistakes in
 the call itself and that a later call did correctly (misnamed arguments, edit text that did not
 match, a script with a syntax error), and keeps failures that are facts about the project
@@ -320,7 +327,10 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
   Pi's own summarization requests are ignored — on `anthropic-messages` that means checking the
   top-level `system` field too, since that is where the summarizer prompt sits on that API. If
   another extension later in the chain replaces the body, the extension keeps the body as it was
-  when its own handler ran.
+  when its own handler ran. A request whose messages equal the kept one's is a re-send, not a
+  new turn, and is ignored. Pi's cache warmer sends one shortly before the prompt cache expires:
+  the same request with a one-token cap. Taking it would drop the messages since the real request,
+  and the summary would then leave out the last reply.
 - Messages that end after it (`message_end`) are converted with pi's `convertToLlm` and encoded the
   way pi-ai encodes them for the API in use: `extensions/encode.ts` for openai-completions (default
   compat), `extensions/anthropic.ts` for anthropic-messages. The tests compare each encoding with

@@ -323,6 +323,12 @@ function isAgentPayload(payload: any): boolean {
 	return !systemText.startsWith(PI_SUMMARIZER_SYSTEM);
 }
 
+/** Whether `next` sends the same messages as the captured payload: a re-send, not a new turn. */
+function isResend(previous: any, next: any): boolean {
+	if (!previous || previous.messages.length !== next.messages.length) return false;
+	return JSON.stringify(previous.messages) === JSON.stringify(next.messages);
+}
+
 /** The encoder for this extension's own messages, on the path the captured payload is on. */
 function encodeSince(ctx: any, api: string | undefined): any[] {
 	const messages = convertToLlm(state.since);
@@ -849,6 +855,11 @@ export default function piHotCompact(pi: any): void {
 		const headers = state.pendingHeaders;
 		state.pendingHeaders = {};
 		if (!isAgentPayload(payload)) return undefined;
+		// pi's cache warmer re-sends the last request with a one-token cap, through the same
+		// payload hook. A re-send is not a new turn: taking it would drop the messages that ended
+		// since the real request, and a summary would leave out the last reply. A real turn
+		// always adds messages, and a compaction or a tree move has already dropped the capture.
+		if (isResend(state.payload, payload)) return undefined;
 		if (state.payload) {
 			try {
 				checkEncoding(ctx, state.payload, payload);

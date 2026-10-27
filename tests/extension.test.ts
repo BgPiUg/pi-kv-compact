@@ -936,6 +936,42 @@ describe("encoding check against the next request", () => {
 		assert.equal(state.since.length, 0);
 	});
 
+	it("ignores a re-send of the captured request (pi's cache warmer), so the reply stays in the summary", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		const p = captureTurn(handlers, c);
+		// The warmer replays the same context with a one-token cap, through the same payload hook.
+		handlers.get("before_provider_headers")!({ headers: { "X-Warm": "1" } }, c);
+		handlers.get("before_provider_request")!({ payload: { ...payload(), max_tokens: 1 } }, c);
+		assert.equal(state.payload, p);
+		assert.equal(state.since.length, 1);
+		assert.deepEqual(state.pendingHeaders, {});
+
+		const { impl, calls } = goodStream();
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.ok(result?.compaction);
+		const body = JSON.parse(calls[0].init.body);
+		assert.deepEqual(body.messages[p.messages.length], encodeMessages([finalReply])[0]);
+		// The cap goes where the captured request had none; the warm request's one-token cap is not taken.
+		assert.equal(body.max_completion_tokens, SETTINGS.maxTokens);
+		assert.equal(body.max_tokens, undefined);
+		assert.equal(calls[0].init.headers["x-warm"], undefined, "the warm request's headers are not taken either");
+	});
+
+	it("does not count a re-send between a tool call and its result as a difference", () => {
+		const { handlers } = wire();
+		const c = ctx();
+		const toolTurn = { ...finalReply, stopReason: "toolUse", content: [{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "wc -l a.txt" } }] };
+		const result = { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [{ type: "text", text: "2 a.txt" }], isError: false, timestamp: ts };
+		handlers.get("before_provider_request")!({ payload: payload() }, c);
+		handlers.get("message_end")!({ message: toolTurn }, c);
+		handlers.get("before_provider_request")!({ payload: { ...payload(), max_tokens: 1 } }, c); // a long tool run
+		handlers.get("message_end")!({ message: result }, c);
+		const next = { ...payload(), messages: [...payload().messages, ...encodeMessages([toolTurn, result])] };
+		handlers.get("before_provider_request")!({ payload: next }, c);
+		assert.deepEqual([state.checks.ok, state.checks.mismatched], [1, 0], c.messages.join("\n"));
+	});
+
 	it("compares with the model's DeepSeek options, so a reasoning_content replay counts as a match", () => {
 		// The reply's thinking is signed "reasoning"; pi sends it as reasoning_content on opencode-go.
 		// An encoder that did not get the model's options would compare its plain field against that
@@ -1132,6 +1168,7 @@ describe("/hot-compact", () => {
 		rmSync(cwd, { recursive: true, force: true });
 	});
 	const run = async (args: string, over: any = {}) => {
+		resetState(); // each run is a fresh process; the same capture twice would be a re-send
 		const { handlers, commands } = wire();
 		const c = ctx({ cwd, getContextUsage: () => ({ tokens: 40_000, percent: 40, contextWindow: 100_000 }), ...over });
 		captureTurn(handlers, c);
