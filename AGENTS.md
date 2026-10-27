@@ -40,17 +40,22 @@ After big code changes, refresh the graph with `trail build` (deterministic,
 no API key, $0).
 <!-- trail:end -->
 
-## Settled review points
+## Documentation
 
-Earlier reviews (HALOGEN_REVIEW.md, DEEPSEEK_REVIEW.md) raised these, and they were checked
-against pi 1.3.0 and pi-ai and left as they are on purpose. Don't report them again unless you
-have new evidence: a test or script that shows the claimed failure through pi's real code path.
+Document the current state only. Don't add history, “earlier review” notes, or references to
+older revisions or commits to README, docs or comments; git history holds those. Keep status
+documents concise: current behavior, current findings, current decisions.
 
-- **Timeouts above 2^31 - 1 ms (`idleTimeoutMs`).** The claim "pi's dispatcher overflows to 1 ms"
-  is wrong. It comes from testing a bare `setTimeout`, which does overflow. undici runs delays
+## Settled decisions
+
+These are deliberate decisions, not open issues. `docs/REVIEW.md` records the current review.
+Don't report them again unless you have new evidence: a test or script that shows the claimed
+failure through pi's real code path.
+
+- **Timeouts above 2^31 - 1 ms (`idleTimeoutMs`).** They map to 0 (no limit). undici runs delays
   over 1 s on its own timer (`RESOLUTION_MS` in undici's `lib/util/timers.js`), not on a native
-  `setTimeout`. A request through pi's `configureHttpDispatcher(3e9)` outlasted a 4 s silence;
-  with 2000 it failed at about 2.5 s. Mapping such values to 0 (no limit) matches what pi does.
+  `setTimeout`, so a large value waits as if unlimited; this matches pi's dispatcher (3e9
+  outlasted a 4 s silence, 2000 failed at about 2.5 s).
 - **The 300 s idle timeout on the summary stream.** It limits silence, not total time.
   llama.cpp sends an SSE comment every 30 s while it processes a prompt, which resets it. pi's
   global undici dispatcher applies the same `httpIdleTimeoutMs` to the extension's `fetch`
@@ -65,13 +70,13 @@ have new evidence: a test or script that shows the claimed failure through pi's 
 - **The `pi-hot-compact` settings block is read from the global settings.json only.** This is
   intentional and documented: `/hot-compact` writes the global file, and a project override
   would hide its writes.
-- **Inventing `max_completion_tokens` when pi sent no cap (#6).** This can't happen: pi always
+- **Inventing `max_completion_tokens` when pi sent no cap.** This can't happen: pi always
   sends a cap (`simple-options.js`, `model.maxTokens`), so the body inherits pi's own field. A
   strict server's 400 would only fall back.
-- **`withLock` instead of pi's `proper-lockfile` (#11).** `proper-lockfile` is a transitive
+- **`withLock` instead of pi's `proper-lockfile`.** `proper-lockfile` is a transitive
   dependency of pi and can't be loaded from an installed extension. The race needs a lock held
   for over 10 s, and the write takes milliseconds.
-- **Message and error excerpts stored in fallback entries (#13).** The session file already
+- **Message and error excerpts stored in fallback entries.** The session file already
   holds the whole conversation, so the excerpts disclose nothing new, and they make
   `/hot-compact status` useful.
 - **A later extension that replaces the request body isn't seen.** `before_provider_request`

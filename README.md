@@ -140,6 +140,7 @@ Built-in profiles, from measurements:
 |---|---|---|---|
 | `*qwen3.8-flash-next*` | `inherit` | 16384 | Halogen 0.18.3 re-renders the prompt for any change to `thinking` or `reasoning_effort` (also from `medium` to `low` or `high`), and nothing is reused. Summaries of 236K–293K-token sessions took 2.0K–2.8K tokens |
 | `*Spark_X2.5_4B*` | `off` | 8192 | llama.cpp keeps the whole cache with reasoning off: a 235K-token session took a 2.3K-token summary in 5 min. With reasoning on (`medium`) one of four summaries ran past 16,384 tokens; the others took 2.8K–5.5K tokens and 6–12 min |
+| `*claude-*` | `inherit` | 16384 (default) | Anthropic's prompt cache is keyed on the whole rendered prompt, so `thinking`, `tools` and `tool_choice` must come back exactly as pi sent them and only `max_tokens` is replaced. The cache lives 5 minutes (an hour where pi sends `cacheRetention: "long"`); `reasoning: "off"` would rewrite that prefix, so it falls back |
 | `*deepseek*` | `inherit` | 16384 (default) | DeepSeek's own `thinkingLevelMap` has no `off`, and the replay has to carry `reasoning_content` on every assistant turn, so the profile pins only `reasoning` and leaves the cap at the default. The opencode Go proxy reports reuse in whole 128-token blocks (samples 2026-10-22) |
 
 `"off"` switches reasoning off in the dialect pi used for the request (`thinking`,
@@ -214,8 +215,8 @@ one they rest on.
 ### DeepSeek
 
 `opencode-go/deepseek-v4.1-flash` carries `requiresReasoningContentOnAssistantMessages` in its own
-`compat`, and the direct `deepseek` provider gets it from pi-ai's detection; either way it used to
-send every DeepSeek compaction to pi. The flag does one thing in pi-ai, and the encoder does the
+`compat`, and the direct `deepseek` provider gets it from pi-ai's detection; either way the hot
+path handles the compaction. The flag does one thing in pi-ai, and the encoder does the
 same: an assistant message that has no `reasoning_content` of its own gets `reasoning_content: ""`,
 written **last** — after `tool_calls` and `reasoning_details` — because the key order is part of
 the bytes the server cached (`openai-completions.js:1049`). Two shapes come out of the samples:
@@ -348,8 +349,10 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ## How it stays exact
 
 - `before_provider_request` gives the exact JSON body of each agent request; the last one is kept.
-  Pi's own summarization requests are ignored — on `anthropic-messages` that means checking the
-  top-level `system` field too, since that is where the summarizer prompt sits on that API. If
+  Pi's own summarization requests do not reach this hook in pi 1.4.0: they call
+  `agent.streamFunction` directly, without `onPayload`. The `PI_SUMMARIZER_SYSTEM` check is a
+  defensive guard for a pi that routes them through the hook; on `anthropic-messages` it also
+  checks the top-level `system` field, where the summarizer prompt would sit. If
   another extension later in the chain replaces the body, the extension keeps the body as it was
   when its own handler ran. A request whose messages equal the kept one's is a re-send, not a
   new turn, and is ignored. Pi's cache warmer sends one shortly before the prompt cache expires:
@@ -393,6 +396,8 @@ npm install --ignore-scripts   # pi 1.4.0 as a dev dependency, for convertToLlm 
 npm test                       # node --test, Node 24 (TypeScript type stripping)
 make help                      # the other targets: link to the installed pi, compact-check, clean
 ```
+
+The current review is in [`docs/REVIEW.md`](docs/REVIEW.md).
 
 The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if
 `tests/mock.ts` says it is missing. Start it with `startMock(args)` and stop it in the test's

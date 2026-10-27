@@ -28,7 +28,12 @@ import { encodeMessages, type EncodeOptions, Unencodable } from "./encode.ts";
 import { globMatch, type ModelSettings, PROFILES } from "./profiles.ts";
 import { buildSummaryBody, cachedTokens, type ReasoningMode, streamSummary, type SummaryOutcome } from "./request.ts";
 
-/** Pi's own summarization requests start with this system prompt; they are not agent turns. */
+/**
+ * Pi's own summarization requests start with this system prompt; they are not agent turns.
+ * pi 1.4.0 builds them in `completeSummarization` with `agent.streamFunction` and no `onPayload`,
+ * so they never reach `before_provider_request`; this stays as a guard for a pi that routes them
+ * through the hook.
+ */
 const PI_SUMMARIZER_SYSTEM = "You are a context summarization assistant";
 
 const FORMAT = `## Goal
