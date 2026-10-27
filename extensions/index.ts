@@ -75,8 +75,13 @@ export const RETRIED_FAILURES =
 	"that were tried and abandoned, and errors that are still unresolved. If the same kind of call " +
 	"mistake happened repeatedly, note the correct usage once under Critical Context.";
 
+/** Said when the request ends at pi's cut point: pi keeps the later messages after the summary. */
+export const KEPT_AFTER =
+	"The conversation continues after this point, and those later messages are kept word for word after " +
+	"this summary. Summarize only the conversation above; do not guess at what comes next.";
+
 /** The instruction appended as the last user message. Same format as pi's own summaries. */
-export function summaryInstruction(hasPreviousSummary: boolean, customInstructions?: string, dropRetriedFailures = true): string {
+export function summaryInstruction(hasPreviousSummary: boolean, customInstructions?: string, dropRetriedFailures = true, keptAfter = false): string {
 	const lead = hasPreviousSummary
 		? "The conversation above begins with a summary of earlier, compacted work, followed by newer messages. " +
 			"Create an updated structured context checkpoint that another LLM will use to continue the work: keep " +
@@ -86,13 +91,13 @@ export function summaryInstruction(hasPreviousSummary: boolean, customInstructio
 			"continue the work.";
 	let text =
 		"STOP working on the task. Do not call tools and do not continue the conversation: ONLY output the " +
-		`summary.\n\n${lead}\n\nUse this EXACT format:\n\n${FORMAT}`;
+		`summary.\n\n${lead}${keptAfter ? ` ${KEPT_AFTER}` : ""}\n\nUse this EXACT format:\n\n${FORMAT}`;
 	if (dropRetriedFailures) text += `\n\n${RETRIED_FAILURES}`;
 	if (customInstructions) text += `\n\nAdditional focus: ${customInstructions}`;
 	return text;
 }
 
-type Key = "enabled" | "reasoning" | "maxTokens" | "minTokens" | "dropRetriedFailures";
+type Key = "enabled" | "reasoning" | "maxTokens" | "minTokens" | "dropRetriedFailures" | "summarizeKept";
 
 interface Settings {
 	enabled: boolean;
@@ -101,13 +106,15 @@ interface Settings {
 	/** Least room the window must leave the summary; below it the hot path falls back to pi. */
 	minTokens: number;
 	dropRetriedFailures: boolean;
+	/** Summarize the messages pi keeps too, instead of stopping at pi's cut point. */
+	summarizeKept: boolean;
 	/** Where each value comes from: "default", "profile <glob>", "settings" or "settings models[<key>]". */
 	sources: Record<Key, string>;
 	/** The built-in profile that matched the model, if any. */
 	profile?: { match: string; note: string };
 }
 
-const DEFAULTS = { enabled: true, reasoning: "inherit" as ReasoningMode, maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true };
+const DEFAULTS = { enabled: true, reasoning: "inherit" as ReasoningMode, maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true, summarizeKept: false };
 
 /** The valid values of one settings layer, in the settings file's names. Invalid ones are ignored. */
 function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
@@ -118,6 +125,7 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
 	if (Number.isInteger(block.max_tokens) && (block.max_tokens as number) > 0) out.maxTokens = block.max_tokens;
 	if (Number.isInteger(block.min_tokens) && (block.min_tokens as number) >= 0) out.minTokens = block.min_tokens;
 	if (typeof block.drop_retried_failures === "boolean") out.dropRetriedFailures = block.drop_retried_failures;
+	if (typeof block.summarize_kept === "boolean") out.summarizeKept = block.summarize_kept;
 	return out;
 }
 
@@ -126,7 +134,7 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
  * the first built-in profile matching `<provider>/<model id>` (profiles.ts), then the block's
  * own values, then its `models` entry for the model (the exact key, else the first matching
  * glob). Keys: enabled, reasoning ("inherit" or "off"), max_tokens, min_tokens,
- * drop_retried_failures. Reasoning "off" is faster but loses the cache on some servers (Halogen).
+ * drop_retried_failures, summarize_kept. Reasoning "off" is faster but loses the cache on some servers (Halogen).
  */
 export function readSettings(model?: { provider?: string; id?: string }): Settings {
 	let block: any = {};
@@ -137,7 +145,7 @@ export function readSettings(model?: { provider?: string; id?: string }): Settin
 	}
 	const settings: Settings = {
 		...DEFAULTS,
-		sources: { enabled: "default", reasoning: "default", maxTokens: "default", minTokens: "default", dropRetriedFailures: "default" },
+		sources: { enabled: "default", reasoning: "default", maxTokens: "default", minTokens: "default", dropRetriedFailures: "default", summarizeKept: "default" },
 	};
 	const apply = (values: Partial<Record<Key, any>>, source: string) => {
 		for (const [k, v] of Object.entries(values) as [Key, any][]) {
@@ -335,6 +343,41 @@ function encodeSince(ctx: any, api: string | undefined): any[] {
 	return api === "anthropic-messages"
 		? encodeAnthropicMessages(messages, { images: imagesSent(ctx), allowEmptySignature: compatFlag(ctx?.model, "allowEmptySignature") })
 		: encodeMessages(messages, encoderOptions(ctx));
+}
+
+/**
+ * Where to end the replayed request so the summary covers only what pi discards: the number of
+ * captured messages before pi's cut point, or why the whole conversation is summarized instead.
+ *
+ * The captured request is the system prompt, the previous summary when there is one, the
+ * messages pi will summarize (`messagesToSummarize`, then `turnPrefixMessages` on a split
+ * turn), and the messages it keeps. That span is encoded the way pi-ai encodes it and must equal
+ * the captured messages at that position exactly; anything else keeps the whole conversation,
+ * so a request is never cut where it cannot be shown to match. pi never cuts in front of a tool
+ * result, so the span cannot end on a tool call whose answer was kept.
+ *
+ * A prefix-matching server (llama.cpp, DeepSeek, OpenAI) still reuses the cut request, which
+ * is a prefix of the one it cached. Anthropic's cache is read at breakpoints, and the cut would
+ * drop pi's, so that API keeps the whole conversation.
+ */
+function cutPoint(ctx: any, payload: any, prep: any, api: string, settings: Settings): { at: number } | { why: string } {
+	if (api !== "openai-completions") return { why: `${api} reads its cache at pi's breakpoint, which a cut would drop` };
+	if (settings.summarizeKept) return { why: "summarize_kept is on" };
+	const span = [...(prep.messagesToSummarize ?? []), ...(prep.turnPrefixMessages ?? [])];
+	if (span.length === 0) return { why: "pi named no messages to summarize" };
+	let encoded: any[];
+	try {
+		encoded = encodeMessages(convertToLlm(span), encoderOptions(ctx));
+	} catch (error) {
+		if (error instanceof Unencodable) return { why: `the messages to summarize cannot be encoded (${error.message})` };
+		throw error;
+	}
+	const messages = payload.messages;
+	const start = (messages[0]?.role === "system" || messages[0]?.role === "developer" ? 1 : 0) + (prep.previousSummary ? 1 : 0);
+	const at = start + encoded.length;
+	if (encoded.length === 0 || at >= messages.length) return { why: "the kept messages do not start inside the captured request" };
+	if (JSON.stringify(messages.slice(start, at)) !== JSON.stringify(encoded)) return { why: "the captured request does not match pi's messages to summarize" };
+	return { at };
 }
 
 /**
@@ -696,14 +739,20 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, `no room in the context window for the summary (${fmt(Math.floor(room))} left of ${fmt(model.contextWindow)} leaves the summary nothing to write)`);
 	}
 
-	let appended: any[];
-	try {
-		appended = encodeSince(ctx, api);
-	} catch (error) {
-		if (error instanceof Unencodable) return fallBack(ctx, `cannot encode ${error.message}`);
-		throw error;
+	// Up to pi's cut point when that can be verified: the messages since the capture are then all
+	// kept, so none are appended.
+	const cut = cutPoint(ctx, payload, prep, api, settings);
+	const sent = "at" in cut ? { ...payload, messages: payload.messages.slice(0, cut.at) } : payload;
+	let appended: any[] = [];
+	if (!("at" in cut)) {
+		try {
+			appended = encodeSince(ctx, api);
+		} catch (error) {
+			if (error instanceof Unencodable) return fallBack(ctx, `cannot encode ${error.message}`);
+			throw error;
+		}
 	}
-	const instruction = summaryInstruction(Boolean(prep.previousSummary), event.customInstructions, settings.dropRetriedFailures);
+	const instruction = summaryInstruction(Boolean(prep.previousSummary), event.customInstructions, settings.dropRetriedFailures, "at" in cut);
 
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 	if (!auth?.ok) return fallBack(ctx, "no credentials for the model");
@@ -717,7 +766,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	const headers = path.headers(state.headers, auth);
 	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
 	const server = settings.reasoning === "off" ? await probeLlamaCpp(base, model.id, headers, fetchImpl, event.signal) : undefined;
-	const body = path.body(payload, appended, instruction, { maxTokens, reasoning: settings.reasoning, llamaCpp: server?.value ?? false });
+	const body = path.body(sent, appended, instruction, { maxTokens, reasoning: settings.reasoning, llamaCpp: server?.value ?? false });
 
 	let outcome;
 	try {
@@ -765,6 +814,10 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 					reasoning: settings.reasoning,
 					...(server ? { llamaCpp: server.value, llamaCppReason: server.reason } : {}),
 					dropRetriedFailures: settings.dropRetriedFailures,
+					// How much of the conversation the summary covers.
+					...("at" in cut
+						? { cutAt: cut.at, capturedMessages: payload.messages.length }
+						: { whole: cut.why }),
 					encoderChecks: { ...state.checks },
 				},
 			},
@@ -792,6 +845,7 @@ function status(ctx: any): string {
 				`max_tokens ${s.maxTokens}${from(s, "maxTokens")}`,
 				`min_tokens ${s.minTokens}${from(s, "minTokens")}`,
 				`drop_retried_failures ${s.dropRetriedFailures}${from(s, "dropRetriedFailures")}`,
+				`summarize_kept ${s.summarizeKept}${from(s, "summarizeKept")}`,
 			].join(", "),
 		...(s.profile ? [`profile ${s.profile.match}: ${s.profile.note}`] : []),
 		...describeCap(s, ctx.model, ctx.getContextUsage?.()),

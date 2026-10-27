@@ -107,6 +107,55 @@ describe("against mock_llm", () => {
 		assert.ok(hc.promptTokens > hc.cachedTokens);
 	});
 
+	it("a request cut at pi's cut point is still served from the cache the later turn left", async () => {
+		const { handlers, c } = wire({ contextWindow: 100_000 });
+		const system = { role: "system", content: "You are a coding agent. ".repeat(50) };
+		const q1 = "Count the lines in a.txt and tell me.";
+		const q2 = "Now count the lines in b.ts.";
+		const send = async (messages: any[]) => {
+			const res = await fetch(`${c.model.baseUrl}/chat/completions`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ model: "mock-model", messages, stream: true, stream_options: { include_usage: true }, max_completion_tokens: 512 }),
+			});
+			return (await res.text())
+				.split("\n")
+				.filter((l) => l.startsWith("data: {"))
+				.map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content ?? "")
+				.join("");
+		};
+		const a1 = await send([system, { role: "user", content: q1 }]);
+		// The second turn, as pi sends it: the server's cache now holds this prompt and its reply.
+		const second = [system, { role: "user", content: q1 }, { role: "assistant", content: a1 }, { role: "user", content: q2 }];
+		const a2 = await send(second);
+		const payload = { model: "mock-model", messages: second, stream: true, stream_options: { include_usage: true }, max_completion_tokens: 512 };
+		handlers.get("before_provider_request")!({ payload }, c);
+		handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: a2 }], stopReason: "stop", timestamp: 1 } }, c);
+
+		// pi keeps the second question and its answer, and summarizes the first exchange.
+		const messagesToSummarize = [
+			{ role: "user", content: q1, timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: a1 }], stopReason: "stop", timestamp: 1 },
+		];
+		const event = {
+			reason: "threshold",
+			preparation: { tokensBefore: 1000, firstKeptEntryId: "e3", messagesToSummarize, fileOps: { read: new Set(), edited: new Set(), written: new Set() } },
+			branchEntries: [],
+			signal: new AbortController().signal,
+		};
+		const result = await hotCompact(event, c, SETTINGS);
+		assert.ok(result?.compaction, c.messages.join("\n"));
+		const hc = result.compaction.details.hotCompact;
+		assert.equal(hc.cutAt, 3);
+		const logged = (await mockRequests()).filter((r: any) => r.path === "/v1/chat/completions");
+		assert.deepEqual(logged.at(-1).body.messages.slice(0, 3), second.slice(0, 3), "the summary request is the second turn cut after the first answer");
+		assert.equal(logged.at(-1).body.messages.length, 4);
+		// Everything up to the cut came from the cache: the first turn's prompt and its answer.
+		const upToCut = logged[0].usage.total_tokens;
+		assert.ok(hc.cachedTokens >= upToCut, `${hc.cachedTokens} reused, the first turn and its answer were ${upToCut}`);
+		assert.ok(hc.promptTokens > hc.cachedTokens);
+	});
+
 	it("at pi's default reserve a 1M window gives a capped, still-hot compaction", async () => {
 		// opencode-go/deepseek-v4.1-flash's shape: a 1M window, 384,000 maxTokens, and pi's
 		// default reserveTokens of 16,384, which is where pi compacts. The room there is

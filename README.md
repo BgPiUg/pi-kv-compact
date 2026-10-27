@@ -15,12 +15,19 @@ and the model summarizes the full context it was working in, tool calls and reas
 Everything else stays pi's: when to compact, the cut point, the kept tail (`keepRecentTokens`),
 split turns, the compaction entry. Only the summary request changes.
 
-One thing does differ. Pi's own summary covers only the messages before the cut point, and it
-summarizes a split turn's prefix separately. The hot summary covers the whole conversation,
-including the recent messages pi then keeps word for word after it. Nothing is lost, but those
-messages appear twice after a compaction, and the summary spends some of its tokens on them.
-Summarizing only up to the cut point would mean truncating the replayed request, and the cache
-reuse depends on that request staying as it is.
+Like pi's own summary, the hot one covers only the messages before pi's cut point. The replayed
+request is cut there, the messages pi keeps word for word are left out, and the instruction says
+they follow the summary. A split turn's prefix is summarized along with the rest, not on its own.
+The cut is made only where pi's messages to summarize, encoded the way pi-ai encodes them, match
+the captured request exactly; otherwise the summary covers the whole conversation, kept messages
+included, as it did before. The `[hot-compact]` transcript line, expanded with Ctrl+O, says
+which one happened, and why.
+
+The cut request is a prefix of the one the server cached, so servers that reuse any matching
+prefix (llama.cpp, DeepSeek, OpenAI) still serve it from the cache. Anthropic reads its cache at
+breakpoints, and pi's breakpoint sits on the last message, which the cut would drop, so on
+anthropic-messages the summary always covers the whole conversation. `summarize_kept: true` does
+the same on every API.
 
 The summary uses pi's format, with one addition: it leaves out tool calls that were mistakes in
 the call itself and that a later call did correctly (misnamed arguments, edit text that did not
@@ -89,6 +96,7 @@ is not read for this block):
 | `max_tokens` | `16384` | Cap for reasoning plus summary, and no more than the model's own `maxTokens` or the room the window leaves (see below). A summary that hits it is discarded and pi's compaction runs |
 | `min_tokens` | `12288` | The least room the window must leave the summary for the hot path to run at all; below it pi's compaction runs. A whole number, or `0` for no floor |
 | `drop_retried_failures` | `true` | Ask the summary to leave out call mistakes that were retried successfully, and keep real failures |
+| `summarize_kept` | `false` | `true` summarizes the whole conversation, the messages pi keeps included, instead of stopping at pi's cut point. anthropic-messages always does |
 | `models` | | Per-model values of the settings above, keyed by `<provider>/<model id>` or a glob on it (`*`, `?`, case-insensitive) |
 
 The right values depend on the model and the server, so they resolve per model, each one

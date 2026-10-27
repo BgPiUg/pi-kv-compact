@@ -7,7 +7,7 @@ import { encodeMessages } from "../extensions/encode.ts";
 import { describeCap, FALLBACK_ENTRY, parseThreshold, RESULT_ENTRY, resultEntry, sessionStats, summaryCap, SUMMARY_SLACK, describeThreshold } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
 import { streamSummary } from "../extensions/request.ts";
-import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
+import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, KEPT_AFTER, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true };
 const ts = 1_792_000_000_000;
@@ -794,6 +794,90 @@ describe("transcript entries", () => {
 	});
 });
 
+describe("the summary stops at pi's cut point", () => {
+	beforeEach(() => resetState());
+
+	const text = (role: string, t: string) => ({ role, content: [{ type: "text", text: t }], ...(role === "assistant" ? { stopReason: "stop" } : {}), timestamp: ts });
+	const q1 = text("user", "Count lines in a.txt");
+	const a1 = text("assistant", "a.txt has 2 lines.");
+	const q2 = text("user", "Now count b.ts");
+	const toolTurn = { ...finalReply, stopReason: "toolUse", content: [{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "wc -l b.ts" } }] };
+	const result = { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [{ type: "text", text: "9 b.ts" }], isError: false, timestamp: ts };
+	const a2 = text("assistant", "b.ts has 9 lines.");
+	const system = payload().messages[0];
+	/** The request pi sent with these messages: the system prompt, then pi-ai's encoding of them. */
+	const sentWith = (...messages: any[]) => ({ ...payload(), messages: [system, ...encodeMessages(messages)] });
+
+	/** Capture `p`, end `since`, and compact with `preparation`. */
+	const compact = async (p: any, preparation: any, opts: { since?: any[]; settings?: any; ctx?: any } = {}) => {
+		const { handlers } = wire();
+		const c = opts.ctx ?? ctx();
+		handlers.get("before_provider_request")!({ payload: p }, c);
+		for (const message of opts.since ?? [finalReply]) handlers.get("message_end")!({ message }, c);
+		const { impl, calls } = goodStream();
+		const out = await hotCompact(compactEvent({ preparation }), c, { ...SETTINGS, ...(opts.settings ?? {}) }, impl);
+		assert.ok(out?.compaction, c.messages.join("\n"));
+		return { body: summaryBody(calls), hc: out.compaction.details.hotCompact };
+	};
+
+	it("sends the request only up to the first kept message, and says the rest is kept", async () => {
+		const p = sentWith(q1, a1, q2);
+		const { body, hc } = await compact(p, { messagesToSummarize: [q1, a1] });
+		assert.deepEqual(body.messages.slice(0, 3), p.messages.slice(0, 3), "the prefix the server cached, unchanged");
+		assert.equal(body.messages.length, 4, "the kept question and the reply since the capture are not sent");
+		assert.equal(body.messages[3].role, "user");
+		assert.ok(body.messages[3].content.includes(KEPT_AFTER));
+		assert.equal(hc.cutAt, 3);
+		assert.equal(hc.capturedMessages, 4);
+		assert.equal(hc.whole, undefined);
+		assert.match(resultEntry({ tokensBefore: 1000, details: { hotCompact: hc } }).rows.join("\n"), /up to pi's cut point: the first 3 of 4 captured messages/);
+	});
+
+	it("starts the span after the previous summary", async () => {
+		const p = { ...payload(), messages: [system, { role: "user", content: "The conversation history before this point was compacted..." }, ...encodeMessages([q1, a1, q2])] };
+		const { body, hc } = await compact(p, { messagesToSummarize: [q1, a1], previousSummary: "## Goal\nOld." });
+		assert.equal(hc.cutAt, 4);
+		assert.deepEqual(body.messages.slice(0, 4), p.messages.slice(0, 4));
+		assert.match(body.messages[4].content, /begins with a summary of earlier, compacted work/);
+	});
+
+	it("takes a split turn's prefix, tool call and result included, up to the kept reply", async () => {
+		const p = sentWith(q1, a1, q2, toolTurn, result, a2);
+		const { body, hc } = await compact(p, { messagesToSummarize: [q1, a1], turnPrefixMessages: [q2, toolTurn, result], isSplitTurn: true });
+		assert.equal(hc.cutAt, 6);
+		assert.equal(body.messages[5].role, "tool", "the span ends on the answered tool call");
+		assert.equal(body.messages.length, 7);
+	});
+
+	it("summarizes the whole conversation when the span does not match the captured request", async () => {
+		const p = sentWith(q1, a1, q2);
+		const { body, hc } = await compact(p, { messagesToSummarize: [q1, text("assistant", "something else")] });
+		assert.equal(hc.cutAt, undefined);
+		assert.match(hc.whole, /does not match/);
+		assert.deepEqual(body.messages.slice(0, 4), p.messages);
+		assert.deepEqual(body.messages[4], encodeMessages([finalReply])[0], "the reply since the capture is appended as before");
+		assert.ok(!body.messages[5].content.includes(KEPT_AFTER));
+	});
+
+	it("summarizes the whole conversation when every captured message would be summarized", async () => {
+		const { hc } = await compact(sentWith(q1, a1, q2), { messagesToSummarize: [q1, a1, q2] });
+		assert.match(hc.whole, /do not start inside the captured request/);
+	});
+
+	it("summarizes the whole conversation, rather than falling back, when the span cannot be encoded", async () => {
+		const image = { role: "user", content: [{ type: "image", mimeType: "image/png", data: "AAAA" }], timestamp: ts };
+		const { hc } = await compact(sentWith(q1, a1, q2), { messagesToSummarize: [image, a1] });
+		assert.match(hc.whole, /cannot be encoded/);
+	});
+
+	it("summarizes the whole conversation with summarize_kept, or without a span from pi", async () => {
+		const p = sentWith(q1, a1, q2);
+		assert.match((await compact(p, { messagesToSummarize: [q1, a1] }, { settings: { summarizeKept: true } })).hc.whole, /summarize_kept/);
+		resetState();
+		assert.match((await compact(p, {})).hc.whole, /no messages to summarize/);
+	});
+});
+
 describe("the summary cap", () => {
 	it("is the smallest of the setting, the model's cap and the room", () => {
 		const f = (o: any) => summaryCap(o);
@@ -1027,8 +1111,17 @@ describe("settings", () => {
 	it("defaults without a settings file", () => {
 		const s = readSettings();
 		assert.deepEqual(values(s), { enabled: true, reasoning: "inherit", maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true });
-		assert.deepEqual(Object.values(s.sources), ["default", "default", "default", "default", "default"]);
+		assert.equal(s.summarizeKept, false);
+		assert.deepEqual(Object.values(s.sources), ["default", "default", "default", "default", "default", "default"]);
 		assert.equal(readSettings({ provider: "x", id: "unknown" }).profile, undefined);
+	});
+	it("reads summarize_kept, globally and per model", () => {
+		write({ summarize_kept: true, models: { "p/m2": { summarize_kept: false } } });
+		assert.equal(readSettings().summarizeKept, true);
+		assert.equal(readSettings().sources.summarizeKept, "settings");
+		assert.equal(readSettings({ provider: "p", id: "m2" }).summarizeKept, false);
+		write({ summarize_kept: "yes" });
+		assert.equal(readSettings().summarizeKept, false, "a non-boolean is ignored");
 	});
 	it("reads the pi-hot-compact block and ignores bad values", () => {
 		write({ enabled: false, reasoning: "off", max_tokens: 4096, min_tokens: 8192, drop_retried_failures: false });

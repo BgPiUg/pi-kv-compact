@@ -683,6 +683,20 @@ async function run(opts: { events?: any[]; status?: number; settings?: any; ctx?
 describe("the hot path on anthropic-messages", () => {
 	beforeEach(() => resetState());
 
+	it("summarizes the whole conversation even when pi names a cut point: a cut would drop pi's cache breakpoint", async () => {
+		const { handlers } = wire();
+		const c = anthropicCtx();
+		handlers.get("before_provider_request")!({ payload: capturedPayload() }, c);
+		handlers.get("message_end")!({ message: asst([{ type: "text", text: "a.txt has 2 lines." }]) }, c);
+		const { impl, calls } = anthropicSse();
+		const result = await hotCompact(compactEvent({ preparation: { messagesToSummarize: [user("Count lines in a.txt")] } }), c, SETTINGS, impl);
+		const hc = result.compaction.details.hotCompact;
+		assert.equal(hc.cutAt, undefined);
+		assert.match(hc.whole, /anthropic-messages/);
+		// The reply since the capture, then the instruction as its own user turn.
+		assert.equal(JSON.parse(calls[0].init.body).messages.length, capturedPayload().messages.length + 2);
+	});
+
 	it("replays the captured request with the new turns and the instruction appended", async () => {
 		const { result, calls } = await run();
 		assert.equal(calls.length, 1);

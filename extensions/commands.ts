@@ -346,6 +346,11 @@ export function resultEntry(compaction: any): { line: string; rows: string[] } {
 		rows: [
 			`reused ${fmt(cached)} of ${fmt(prompt)} prompt tokens · ${fmt(Math.max(prompt - cached, 0))} uncached prefill`,
 			...(wrote > 0 ? [`wrote ${fmt(wrote)} to the cache`] : []),
+			...(num(h.cutAt) !== undefined
+				? [`summarized up to pi's cut point: the first ${fmt(h.cutAt)} of ${fmt(h.capturedMessages ?? 0)} captured messages`]
+				: typeof h.whole === "string"
+					? [`summarized the whole conversation, the kept messages too: ${h.whole}`]
+					: []),
 			`model ${h.model ?? "?"} · cap ${num(h.maxTokens) !== undefined ? fmt(h.maxTokens) : "?"} · reasoning ${h.reasoning ?? "?"}`,
 			...(typeof h.llamaCpp === "boolean" ? [`llama.cpp ${h.llamaCpp ? "detected" : "not detected"} (${h.llamaCppReason ?? "?"})`] : []),
 			...(checks ? [`encoder checks so far: ${checks.ok ?? 0} matched, ${checks.mismatched ?? 0} differed, ${checks.unencodable ?? 0} skipped`] : []),

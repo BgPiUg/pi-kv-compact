@@ -12,6 +12,8 @@ export interface ModelSettings {
 	/** Least room the summary needs to be worth sending hot, as `min_tokens` in the settings block. */
 	min_tokens?: number;
 	drop_retried_failures?: boolean;
+	/** Summarize the messages pi keeps too, as `summarize_kept` in the settings block. */
+	summarize_kept?: boolean;
 }
 
 export interface Profile extends ModelSettings {
