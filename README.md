@@ -63,6 +63,22 @@ faster; what it buys is a summary of the full context. It should also win on tim
 where pi's re-serialized text (hundreds of tool calls and results) has to be processed from
 scratch, but that is not measured yet.
 
+The summary stopping at pi's cut point, against the whole conversation (`summarize_kept: true`), on
+Halogen with Qwen 3.8 Flash Next, thinking low (2026-10-27). Each session is three turns that read
+one ~13K-token file each, followed by a compaction (about 62K tokens before it) and a question about
+the codeword in each file:
+
+| Summary covers | Prompt tokens reused | Summary + reasoning | Time | Codewords recalled |
+|---|---|---|---|---|
+| Up to pi's cut point (8 of 14 messages) | 41,443 of 41,877 (99.0%) | 260 + 149 tokens | 12.0 s | 3/3 |
+| The whole conversation | 61,779 of 62,191 (99.3%) | 392 + 186 tokens | 16.4 s | 3/3 |
+
+The cut request is a prefix of the one Halogen cached, so only the instruction was new in both
+runs, about 430 tokens. Pi cut in the middle of the second turn, so the first two files' codewords
+were only in the summary. pi kept about 12K tokens either way. To repeat it:
+`tools/paid-compact-check.py halogen-flash-server/halogen-qwen3.8-flash-next --local --turns
+--files 3 --thinking low`, and again with `--settings '{"summarize_kept": true}'`.
+
 ## Install
 
 Add the directory to `packages` in `~/.pi/agent/settings.json`, and set the trigger with pi's own

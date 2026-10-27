@@ -2,13 +2,21 @@
 """Forced /compact on a real model, with pi-hot-compact loaded: did the hot path run, and did the
 provider reuse the cache?
 
-    tools/paid-compact-check.py MODEL [--thinking LEVEL] [--files N] [--mock URL]
+    tools/paid-compact-check.py MODEL [--thinking LEVEL] [--files N] [--mock URL | --local] [--turns]
+                                      [--settings JSON]
 
 MODEL is provider/id, e.g. opencode-go/deepseek-v4.1-flash or opencode-go/claude-haiku-5-5.
 PAID unless --mock is given: the session reads N files (~13K tokens each) with the read tool,
 then `compact` is sent over pi's RPC mode, then a question only the summary can answer.
 The key is never read here: pi runs ~/.pi/agent/bin/opencode-key itself. With --mock URL the
-model's baseUrl points at a mock_llm server (any key) and nothing is spent.
+model's baseUrl points at a mock_llm server (any key) and nothing is spent. With --local the
+provider comes from your own ~/.pi/agent/models.json (linked, not copied), for a server of your
+own such as halogen-flash-server.
+
+--turns reads one file per prompt instead of all of them in one, so pi's cut point falls between
+turns: the first file's codeword is then only in the summary, and with the cut on, the summary
+request stops at that point (details.hotCompact.cutAt). --settings sets the pi-hot-compact block,
+e.g. '{"summarize_kept": true}' for the whole-conversation summary to compare against.
 """
 from __future__ import annotations
 
@@ -105,6 +113,9 @@ def main() -> int:
     ap.add_argument("--thinking", default="high")
     ap.add_argument("--files", type=int, default=3)
     ap.add_argument("--mock")
+    ap.add_argument("--local", action="store_true")
+    ap.add_argument("--turns", action="store_true")
+    ap.add_argument("--settings", default="{}")
     a = ap.parse_args()
     provider = a.model.split("/")[0]
     work = Path(tempfile.mkdtemp(prefix="paid-compact-"))
@@ -114,11 +125,14 @@ def main() -> int:
     store = Path.home() / ".pi/agent/models-store.json"
     if store.exists():
         (agent / "models-store.json").write_text(store.read_text())
-    (agent / "settings.json").write_text("{}")
-    prov = {"apiKey": "mock"} if a.mock else {"apiKey": "!$HOME/.pi/agent/bin/opencode-key"}
-    if a.mock:
-        prov["baseUrl"] = a.mock
-    (agent / "models.json").write_text(json.dumps({"providers": {provider: prov}}))
+    (agent / "settings.json").write_text(json.dumps({"pi-hot-compact": json.loads(a.settings)}))
+    if a.local:
+        (agent / "models.json").symlink_to(Path.home() / ".pi/agent/models.json")
+    else:
+        prov = {"apiKey": "mock"} if a.mock else {"apiKey": "!$HOME/.pi/agent/bin/opencode-key"}
+        if a.mock:
+            prov["baseUrl"] = a.mock
+        (agent / "models.json").write_text(json.dumps({"providers": {provider: prov}}))
     words = [make_file(proj / f"file{chr(97 + i)}.txt", i) for i in range(a.files)]
     env = {**os.environ, "PI_CODING_AGENT_DIR": str(agent)}
     env.pop("OPENCODE_API_KEY", None) if a.mock else None
@@ -127,8 +141,9 @@ def main() -> int:
            "--session-dir", str(work / "sess"), "--model", a.model, "--thinking", a.thinking]
     rpc = Rpc(cmd, env, proj)
     try:
-        names = ", ".join(f"file{chr(97 + i)}.txt" for i in range(a.files))
-        rpc.prompt(f"Read each of these files completely with the read tool: {names}. Then reply with just: done.")
+        files = [f"file{chr(97 + i)}.txt" for i in range(a.files)]
+        for names in ([[f] for f in files] if a.turns else [files]):
+            rpc.prompt(f"Read each of these files completely with the read tool: {', '.join(names)}. Then reply with just: done.")
         print("session built; assistant said:", rpc.last_assistant_text().strip()[:80])
         cid = rpc.send({"type": "compact"})
         r = rpc.wait(lambda e: e.get("id") == cid and e.get("type") == "response", 900)
@@ -139,6 +154,7 @@ def main() -> int:
         print("usage:", json.dumps(data.get("usage")))
         print("details:", json.dumps(details)[:800])
         hot = bool(details.get("hotCompact"))
+        hc = details.get("hotCompact") or {}
         rpc.prompt("What was the codeword in each of the files? List them in order, one per line.")
         answer = rpc.last_assistant_text()
         print("answer:", answer.strip())
@@ -148,6 +164,12 @@ def main() -> int:
         print()
         print(f"hot compaction taken : {hot}")
         print(f"cache read on summary: {cache} of ~{before} tokens before")
+        if hot:
+            print(f"summary request      : {hc.get('cachedTokens')} of {hc.get('promptTokens')} prompt tokens reused, "
+                  f"{hc.get('summaryTokens', hc.get('completionTokens'))} summary + {hc.get('reasoningTokens', hc.get('reasoningChars'))} reasoning, "
+                  f"{(hc.get('ms') or 0) / 1000:.1f} s")
+            print("covered              : " + (f"up to pi's cut point, the first {hc['cutAt']} of {hc.get('capturedMessages')} captured messages"
+                                                if "cutAt" in hc else f"the whole conversation ({hc.get('whole')})"))
         print(f"codewords recalled   : {len(words) - len(missing)}/{len(words)}" + (f" (missing {missing})" if missing else ""))
         fb = [l for l in rpc.err if "hot-compact" in l]
         print("extension stderr     :", fb[-3:] or "-")
