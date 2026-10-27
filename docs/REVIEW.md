@@ -3,32 +3,11 @@
 Reviewed against pi 1.4.0 (`@earendil-works/pi-coding-agent` 1.4.0 and the bundled
 `@earendil-works/pi-ai` 1.4.0). `npm test` → **238 pass, 0 fail**.
 
-No High or Medium issues. Two Low code findings; the two README gaps are fixed.
+No High or Medium issues. One Low code finding; the two README gaps are fixed.
 
 ---
 
 ## Findings
-
-### `readSse` leaves the response reader open when `onData` throws
-
-`extensions/request.ts:113-135` calls `reader.cancel()` only after the read loop finishes.
-`onData` can throw at `request.ts:153-154` (`JSON.parse` or `chunk.error`) and at
-`anthropic.ts:209` (an Anthropic `error` event); `reader.read()` can also reject. Those paths skip
-the cancel and do not abort the fetch signal (unlike the idle timeout).
-
-Reproduced with a `ReadableStream` that sends an `{"error":...}` event and stays open:
-
-```
-threw: stream error: {"message":"Overloaded"}
-reader cancelled: false
-```
-
-The body stays locked and unread, so the connection can linger until GC instead of returning to
-the pool. One per failed summary, so low volume, but avoidable.
-
-Fix: wrap the loop in `try { ... } finally { await reader.cancel().catch(() => undefined); }`,
-and add a test whose stream records `cancel()`. The existing tests (`anthropic.test.ts:462,515`)
-use an in-memory `Response` and only assert the rejection.
 
 ### `probeLlamaCpp` caches transient HTTP failures as a permanent “not llama.cpp”
 
@@ -88,5 +67,5 @@ Fix: don't cache 5xx/408/429 (cache 2xx, and optionally 404), or add a short TTL
 
 ## Bottom line
 
-No High or Medium issues. Two Low code findings remain open: SSE reader cancellation and
-HTTP-error caching in `probeLlamaCpp`. No new security issues were found.
+No High or Medium issues. One Low code finding remains open: HTTP-error caching in
+`probeLlamaCpp`. No new security issues were found.

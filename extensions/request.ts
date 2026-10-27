@@ -119,20 +119,23 @@ async function readSse(
 		return data.length > 0 && onData(data);
 	};
 	let done = false;
-	while (!done) {
-		const { value, done: eof } = await reader.read();
-		if (eof) break;
-		touch();
-		buffer += decoder.decode(value, { stream: true });
-		let newline: number;
-		while (!done && (newline = buffer.indexOf("\n")) >= 0) {
-			const line = buffer.slice(0, newline).replace(/\r$/, "");
-			buffer = buffer.slice(newline + 1);
-			done = handle(line);
+	try {
+		while (!done) {
+			const { value, done: eof } = await reader.read();
+			if (eof) break;
+			touch();
+			buffer += decoder.decode(value, { stream: true });
+			let newline: number;
+			while (!done && (newline = buffer.indexOf("\n")) >= 0) {
+				const line = buffer.slice(0, newline).replace(/\r$/, "");
+				buffer = buffer.slice(newline + 1);
+				done = handle(line);
+			}
 		}
+		if (!done && buffer.length > 0) handle(buffer.trim());
+	} finally {
+		await reader.cancel().catch(() => undefined);
 	}
-	if (!done && buffer.length > 0) handle(buffer.trim());
-	await reader.cancel().catch(() => undefined);
 }
 
 /**

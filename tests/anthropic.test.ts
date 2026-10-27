@@ -521,6 +521,26 @@ describe("streamAnthropicSummary", () => {
 		await assert.rejects(streamAnthropicSummary("http://x/v1/messages?beta=true", {}, {}, undefined, impl, 0), /overloaded_error/);
 	});
 
+	it("cancels the response reader when an error event throws", async () => {
+		let cancelled = false;
+		const body = new ReadableStream({
+			start(controller) {
+				controller.enqueue(
+					new TextEncoder().encode(
+						'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1}}}\n\n' +
+							'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+					),
+				);
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const impl = (async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+		await assert.rejects(streamAnthropicSummary("http://x/v1/messages?beta=true", {}, {}, undefined, impl, 0), /overloaded_error/);
+		assert.equal(cancelled, true);
+	});
+
 	it("gives up when the stream goes silent past the idle limit", async () => {
 		const impl = (async (_url: string, init: any) => {
 			const body = new ReadableStream({

@@ -430,6 +430,21 @@ describe("hot compaction", () => {
 		assert.ok(outcome.ms >= 100, "longer than the idle limit in total");
 	});
 
+	it("cancels the response reader when an SSE error throws", async () => {
+		let cancelled = false;
+		const body = new ReadableStream({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('data: {"error":{"message":"Overloaded"}}\n\n'));
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const impl = (async () => new Response(body, { status: 200 })) as unknown as typeof fetch;
+		await assert.rejects(streamSummary("http://s/v1/chat/completions", {}, {}, undefined, impl, 1000), /stream error/);
+		assert.equal(cancelled, true);
+	});
+
 	it("reads httpIdleTimeoutMs as pi does, string forms included", () => {
 		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-idle-"));
 		try {
