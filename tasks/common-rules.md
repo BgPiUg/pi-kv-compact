@@ -1,7 +1,7 @@
 ## Rules (all pi-hot-compact tasks)
 
 - Spec: the matching section of `TODO.md`. Where it gives pi-ai line numbers, pi-ai's code in
-  `node_modules/@earendil-works/pi-ai/` (pi 1.3.0, kept at that version) wins over the TODO.
+  `node_modules/@earendil-works/pi-ai/` (pi 1.4.0, kept at that version) wins over the TODO.
 - Tests run with `npm test`. Each behaviour gets a test that fails without the fix (revert the
   code, see it fail).
 - Encoders are tested against pi-ai's own `convertMessages`, as `tests/encode.test.ts` does, not

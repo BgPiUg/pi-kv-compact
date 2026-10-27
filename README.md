@@ -389,9 +389,9 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ## Development
 
 ```sh
-npm install --ignore-scripts   # pi 1.3.0 as a dev dependency, for convertToLlm and the reference encoder
+npm install --ignore-scripts   # pi 1.4.0 as a dev dependency, for convertToLlm and the reference encoder
 npm test                       # node --test, Node 24 (TypeScript type stripping)
-python3 -m pytest -q           # the same suite through the wrapper in tests/py/ (one case per test file)
+make help                      # the other targets: link to the installed pi, compact-check, clean
 ```
 
 The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if

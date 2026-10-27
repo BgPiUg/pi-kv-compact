@@ -114,13 +114,14 @@ function encodeAssistant(msg: any, opts: EncodeOptions): any | undefined {
 	return hasContent || out.tool_calls ? out : undefined;
 }
 
+/** pi-ai 1.4.0 replaces a whitespace-only result with the placeholder; 0.99.1 sent the spaces. */
 function encodeToolResult(msg: any): any {
 	if (msg.content.some((c: any) => c.type === "image")) throw new Unencodable("tool result with an image");
 	const text = msg.content
 		.filter((b: any) => b.type === "text")
 		.map((b: any) => b.text)
 		.join("\n");
-	return { role: "tool", content: sanitize(text.length > 0 ? text : "(no tool output)"), tool_call_id: msg.toolCallId };
+	return { role: "tool", content: sanitize(text.trim().length > 0 ? text : "(no tool output)"), tool_call_id: msg.toolCallId };
 }
 
 /**

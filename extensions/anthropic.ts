@@ -87,8 +87,8 @@ function encodeAssistant(msg: any, opts: AnthropicEncodeOptions): any | undefine
 /**
  * One `tool_result` block. Text-only results carry the text as a plain string, as pi-ai's
  * `convertContentBlocks` returns it. A result that carries an image is left to the fallback:
- * pi-ai 1.3.0 moves the images of an *error* result out of the block and after the whole run
- * of results, and 0.99.1 does not, so the bytes depend on which pi-ai is loaded.
+ * pi-ai 1.3.0 and 1.4.0 move the images of an *error* result out of the block and after the
+ * whole run of results, and 0.99.1 does not, so the bytes depend on which pi-ai is loaded.
  */
 function encodeToolResultBlock(msg: any): any {
 	if (msg.content.some((c: any) => c.type === "image")) throw new Unencodable("a tool result with an image");
