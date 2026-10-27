@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
-import { describeCap, FALLBACK_ENTRY, parseThreshold, sessionStats, summaryCap, SUMMARY_SLACK, describeThreshold } from "../extensions/commands.ts";
+import { describeCap, FALLBACK_ENTRY, parseThreshold, RESULT_ENTRY, resultEntry, sessionStats, summaryCap, SUMMARY_SLACK, describeThreshold } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
 import { streamSummary } from "../extensions/request.ts";
 import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
@@ -43,12 +43,14 @@ function wire() {
 	const handlers = new Map<string, Function>();
 	const commands = new Map<string, any>();
 	const entries: any[] = [];
+	const renderers = new Map<string, Function>();
 	piHotCompact({
 		on: (name: string, fn: Function) => handlers.set(name, fn),
 		registerCommand: (name: string, spec: any) => commands.set(name, spec),
+		registerEntryRenderer: (customType: string, fn: Function) => renderers.set(customType, fn),
 		appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
 	});
-	return { handlers, commands, entries };
+	return { handlers, commands, entries, renderers };
 }
 
 function ctx(overrides: any = {}) {
@@ -736,6 +738,59 @@ describe("falls back to pi's compaction", () => {
 		}) as unknown as typeof fetch;
 		assert.equal(await hotCompact(compactEvent({ signal: abort.signal }), c, SETTINGS, aborting), undefined);
 		assert.equal(await hotCompact(compactEvent(), c, { ...SETTINGS, enabled: false }, goodStream().impl), undefined);
+	});
+});
+
+describe("transcript entries", () => {
+	beforeEach(() => resetState());
+
+	/** A theme that tags each colour, so a test can see which one a part got. */
+	const theme = { bg: (_k: string, t: string) => t, fg: (k: string, t: string) => `<${k}>${t}` };
+	const render = (renderers: Map<string, Function>, entry: any, expanded: boolean) =>
+		renderers.get(entry.customType)!(entry, { expanded }, theme).render(200).join("\n");
+
+	it("records the result line once pi has saved the hot compaction, not when the hook returns", async () => {
+		const { handlers, entries, renderers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const { impl } = goodStream();
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		// A later extension's result or an abort could still replace or cancel it here.
+		assert.equal(entries.length, 0);
+
+		handlers.get("session_compact")!({ compactionEntry: { type: "compaction", ...result.compaction }, fromExtension: true }, c);
+		assert.equal(entries.length, 1);
+		assert.equal(entries[0].customType, RESULT_ENTRY);
+		assert.deepEqual(entries[0].data, resultEntry(result.compaction));
+		const collapsed = render(renderers, entries[0], false);
+		assert.match(collapsed, /\[hot-compact\]/);
+		assert.match(collapsed, /cache reuse/);
+		assert.doesNotMatch(collapsed, /uncached prefill/);
+		assert.match(render(renderers, entries[0], true), /uncached prefill/);
+	});
+
+	it("records nothing for a compaction that is not this extension's", () => {
+		const { handlers, entries } = wire();
+		handlers.get("session_compact")!({ compactionEntry: { type: "compaction", tokensBefore: 1, details: {} }, fromExtension: true }, ctx());
+		handlers.get("session_compact")!({ compactionEntry: { type: "compaction", tokensBefore: 1 }, fromExtension: false }, ctx());
+		assert.equal(entries.length, 0);
+	});
+
+	it("calls a summary whose split is unknown output, and counts reasoning seen only as chars", () => {
+		const entry = (h: any) => resultEntry({ tokensBefore: 40_000, details: { hotCompact: { promptTokens: 1000, cachedTokens: 992, ms: 1500, ...h } } });
+		assert.equal(entry({ completionTokens: 900, reasoningChars: 4000 }).line, "40,000 → 900 output + ~4,000 reasoning chars · 99.2% cache reuse · 1.5 s");
+		assert.equal(entry({ completionTokens: 900, summaryTokens: 600, reasoningTokens: 300 }).line, "40,000 → 600 summary + 300 reasoning · 99.2% cache reuse · 1.5 s");
+		assert.equal(entry({ completionTokens: 900, summaryTokens: 900 }).line, "40,000 → 900 summary · 99.2% cache reuse · 1.5 s");
+	});
+
+	it("renders a fallback entry, including one written before it had rows", async () => {
+		const { handlers, entries, renderers } = wire();
+		const c = ctx();
+		await hotCompact(compactEvent(), c, SETTINGS, goodStream().impl); // nothing captured
+		assert.match(render(renderers, entries[0], false), /\[hot-compact fell back\].*<warning>no request captured/);
+		assert.match(render(renderers, entries[0], true), /re-sends the conversation as text/);
+		const old = { type: "custom", customType: FALLBACK_ENTRY, data: { reason: "context overflow" } };
+		assert.match(render(renderers, old, true), /<warning>context overflow/);
 	});
 });
 

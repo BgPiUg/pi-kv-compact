@@ -11,9 +11,10 @@
  * unencodable message, an error), it returns nothing and pi's own compaction runs.
  */
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDir, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
+import { agentDir, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, RESULT_ENTRY, resultEntry, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
 import {
 	anthropicCachedTokens,
 	anthropicMessagesUrl,
@@ -369,15 +370,28 @@ function checkEncoding(ctx: any, previous: any, next: any): void {
 	}
 }
 
-/** Records a fallback in the session, for /hot-compact's statistics; set when pi loads the extension. */
+/** Records a custom entry in the session (a fallback, a hot result); set when pi loads the extension. */
 let appendEntry: ((customType: string, data: any) => void) | undefined;
 
-/** Skip the hot path: pi's own compaction runs instead. */
+/**
+ * Skip the hot path: pi's own compaction runs instead.
+ *
+ * The reason is persisted for `sessionStats`, and the entry is rendered too so a fallback is
+ * visible in the transcript instead of only in the transient notify, which is easy to miss and gone
+ * on resume. A fallback is worth seeing: the conversation gets re-sent as text and the server
+ * prefills all of it again, which is the cost this extension exists to avoid.
+ */
 function fallBack(ctx: any, why: string): undefined {
 	state.last = `fell back to pi's compaction: ${why}`;
 	notify(ctx, `${why}; using pi's compaction`);
 	try {
-		appendEntry?.(FALLBACK_ENTRY, { reason: why });
+		appendEntry?.(FALLBACK_ENTRY, {
+			reason: why,
+			rows: [
+				"unless another extension compacts, pi re-sends the conversation as text and the server prefills it again",
+				`model ${ctx?.model?.provider ?? "?"}/${ctx?.model?.id ?? "?"}`,
+			],
+		});
 	} catch {
 		// Statistics only.
 	}
@@ -809,7 +823,19 @@ export default function piHotCompact(pi: any): void {
 	appendEntry = typeof pi.appendEntry === "function" ? (type, data) => pi.appendEntry(type, data) : undefined;
 	pi.on("session_start", () => resetState());
 	// After a compaction or a move in the session tree the captured request is another context.
-	pi.on("session_compact", () => forgetRequest());
+	// A hot compaction also gets its companion line here rather than when the hook returns: by
+	// now pi has saved the entry, so a later extension's result or an abort cannot leave a line
+	// describing a compaction that never landed.
+	pi.on("session_compact", (event: any) => {
+		forgetRequest();
+		const entry = event?.compactionEntry;
+		if (!event?.fromExtension || !entry?.details?.hotCompact) return;
+		try {
+			appendEntry?.(RESULT_ENTRY, resultEntry(entry));
+		} catch {
+			// Display only.
+		}
+	});
 	pi.on("session_tree", () => forgetRequest());
 
 	// pi fires this for every request, its own summaries included, and before the payload
@@ -847,6 +873,27 @@ export default function piHotCompact(pi: any): void {
 	});
 
 	pi.on("session_before_compact", (event: any, ctx: any) => hotCompact(event, ctx, readSettings(ctx.model)));
+
+	// Companion transcript entries. Pi's `[compaction]` line is rendered by a hardcoded core
+	// component that sees only `tokensBefore`, and `getEntryRenderer` is consulted only for
+	// `type: "custom"`, so these are separate entries rather than a replacement. A result entry
+	// carries a `line`; a fallback entry has only its `reason` (and older ones no `rows` either).
+	const companionRenderer = (isFallback: boolean) => (entry: any, opts: any, theme: any) => {
+		const d = entry?.data ?? {};
+		const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
+		const label = isFallback
+			? theme.fg("customMessageLabel", "\x1b[1m[hot-compact fell back]\x1b[22m")
+			: theme.fg("customMessageLabel", "\x1b[1m[hot-compact]\x1b[22m");
+		box.addChild(new Text(`${label} ${theme.fg(isFallback ? "warning" : "customMessageText", d.line ?? d.reason ?? "")}`, 0, 0));
+		if (opts?.expanded) {
+			for (const row of d.rows ?? []) {
+				box.addChild(new Text(theme.fg("dim", `  ${row}`), 0, 0));
+			}
+		}
+		return box;
+	};
+	pi.registerEntryRenderer?.(RESULT_ENTRY, companionRenderer(false));
+	pi.registerEntryRenderer?.(FALLBACK_ENTRY, companionRenderer(true));
 
 	pi.registerCommand?.("hot-compact", {
 		description: "pi-hot-compact: status (default), threshold [N%], help",

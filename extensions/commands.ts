@@ -18,6 +18,17 @@ export const SUMMARY_SLACK = 1024;
 /** customType of the session entry recorded when the hot path falls back to pi's compaction. */
 export const FALLBACK_ENTRY = "hot-compact-fallback";
 
+/**
+ * customType of the session entry recorded when the hot path produces a summary.
+ *
+ * Pi renders its own compaction line from `tokensBefore` alone (`createCompactionSummaryMessage`
+ * never sees the entry's `details`; `usage` only becomes a "tokens billed" notice), and
+ * `compactionSummary` has no extension renderer hook. This companion entry carries what that line
+ * cannot show: the cache reuse and the summary/reasoning split. Custom entries do not enter the LLM
+ * context, so it costs nothing.
+ */
+export const RESULT_ENTRY = "hot-compact-result";
+
 export const HELP = [
 	"/hot-compact [status]        state, settings and this session's compaction statistics",
 	"/hot-compact threshold       when pi compacts with the current model, and the cap the summary gets there",
@@ -309,4 +320,35 @@ export function sessionStats(entries: any[]): string[] {
 		lines.push(`  fell back ${fallbacks.length}×: ${[...reasons].map(([r, n]) => (n > 1 ? `${r} (${n}×)` : r)).join("; ")}`);
 	}
 	return lines;
+}
+
+/**
+ * The companion line and the expanded rows for a hot compaction, from the compaction entry pi
+ * saved. It reads only what `details.hotCompact` recorded, so it describes the compaction that
+ * actually landed. A summary whose split is unknown is called output, as `state.last` and
+ * `sessionStats` call it: that count includes the reasoning.
+ */
+export function resultEntry(compaction: any): { line: string; rows: string[] } {
+	const h = compaction?.details?.hotCompact ?? {};
+	const num = (v: unknown) => (typeof v === "number" ? v : undefined);
+	const prompt = num(h.promptTokens) ?? 0;
+	const cached = num(h.cachedTokens) ?? 0;
+	const reasoningTokens = num(h.reasoningTokens);
+	const reasoningChars = num(h.reasoningChars) ?? 0;
+	const output =
+		num(h.summaryTokens) !== undefined ? `${fmt(h.summaryTokens)} summary` : `${fmt(num(h.completionTokens) ?? 0)} output`;
+	const reasoning =
+		reasoningTokens !== undefined ? ` + ${fmt(reasoningTokens)} reasoning` : reasoningChars > 0 ? ` + ~${fmt(reasoningChars)} reasoning chars` : "";
+	const checks = h.encoderChecks;
+	const wrote = num(h.cacheCreationTokens) ?? 0;
+	return {
+		line: `${fmt(compaction?.tokensBefore ?? 0)} → ${output}${reasoning} · ${pct(cached, prompt)} cache reuse · ${secs(num(h.ms) ?? 0)}`,
+		rows: [
+			`reused ${fmt(cached)} of ${fmt(prompt)} prompt tokens · ${fmt(Math.max(prompt - cached, 0))} uncached prefill`,
+			...(wrote > 0 ? [`wrote ${fmt(wrote)} to the cache`] : []),
+			`model ${h.model ?? "?"} · cap ${num(h.maxTokens) !== undefined ? fmt(h.maxTokens) : "?"} · reasoning ${h.reasoning ?? "?"}`,
+			...(typeof h.llamaCpp === "boolean" ? [`llama.cpp ${h.llamaCpp ? "detected" : "not detected"} (${h.llamaCppReason ?? "?"})`] : []),
+			...(checks ? [`encoder checks so far: ${checks.ok ?? 0} matched, ${checks.mismatched ?? 0} differed, ${checks.unencodable ?? 0} skipped`] : []),
+		],
+	};
 }

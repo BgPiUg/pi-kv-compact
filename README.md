@@ -257,6 +257,14 @@ reused, the reasoning they took, and the time; for pi's own the prompt sizes; an
 path fell back (each fallback is recorded as a `hot-compact-fallback` session entry, which is
 not sent to the model).
 
+The transcript shows both kinds of entry next to pi's own `[compaction]` line, which shows only
+the size before. A `[hot-compact]` line follows a hot compaction once pi has saved it, with the
+summary and reasoning tokens, the share of the prompt the server reused, and the time. A
+`[hot-compact fell back]` line gives the reason for a fallback. Expanding tool output (Ctrl+O)
+shows more detail: the uncached prefill, the cap, and the encoder checks. On resume, pi draws the
+compaction above the messages it kept, so the `[hot-compact]` line appears after those messages,
+not right beside `[compaction]`.
+
 `threshold` resolves pi's `reserveTokens` the way pi does (a project `.pi/settings.json` over the
 global one, a model override over the ordinary setting, then pi's default 16,384) and shows the
 context size above which pi compacts. `threshold 75%` (also `75` or `0.75`) writes
