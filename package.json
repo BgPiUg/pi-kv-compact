@@ -1,5 +1,5 @@
 {
-  "name": "pi-hot-compact",
+  "name": "pi-kv-compact",
   "version": "0.1.0",
   "description": "Pi compaction summaries that reuse the conversation's KV cache instead of re-sending it as text",
   "keywords": ["pi-package", "compaction", "kv-cache", "llama.cpp"],
@@ -7,10 +7,27 @@
   "license": "MIT",
   "type": "module",
   "pi": {
-    "extensions": ["./extensions"]
+    "extensions": ["./extensions/index.ts"]
   },
   "scripts": {
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "pack": "npm pack --dry-run",
+    "prepublishOnly": "npm test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BgPiUg/pi-kv-compact.git"
+  },
+  "homepage": "https://github.com/BgPiUg/pi-kv-compact#readme",
+  "bugs": {
+    "url": "https://github.com/BgPiUg/pi-kv-compact/issues"
+  },
+  "files": [
+    "extensions",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

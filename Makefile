@@ -34,6 +34,10 @@ help:
 	@echo
 	@echo "    graph:              refresh the trail graph (.trail/cache/) after big code changes"
 	@echo
+	@echo "    pack:               build the npm tarball and show what it ships"
+	@echo "    publish:            publish to npm (requires: a token that bypasses 2FA)"
+	@echo "    release:            bump, commit and tag a release (required: V=X.Y.Z), e.g. make V=0.1.1 release"
+	@echo
 	@echo "    clean:              clean the build tree"
 	@echo "    distclean (dc):     clean everything (even node_modules)"
 	@echo
@@ -84,6 +88,24 @@ halogen-check:
 .PHONY: graph
 graph:
 	trail build
+
+
+.PHONY: pack
+pack:
+	npm pack --dry-run
+
+
+.PHONY: publish
+publish:
+	npm publish
+
+
+.PHONY: release
+release:
+	@[ -n "$(V)" ] || { echo "Error: V is not set.  Usage: make V=X.Y.Z release"; exit 1; }
+	@[ -z "$$(git status --porcelain)" ] || { echo "Error: the working tree is dirty; commit or stash first."; exit 1; }
+	npm version "$(V)"
+	@echo "Tagged v$(V). Push with: git push origin master --follow-tags"
 
 
 .PHONY: clean

@@ -81,13 +81,20 @@ were only in the summary. pi kept about 12K tokens either way. To repeat it:
 
 ## Install
 
-Add the directory to `packages` in `~/.pi/agent/settings.json`, and set the trigger with pi's own
-per-model override (or `/hot-compact threshold 75%`). `reserveTokens` is what pi keeps free, so
-25% of a 524,288 window compacts at 75%, leaving room to write the summary:
+```sh
+pi install npm:pi-kv-compact    # into your pi profile
+pi -e npm:pi-kv-compact         # or just this run
+```
+
+From a checkout, `pi install ./`. The npm package is `pi-kv-compact`; the project, the
+`/hot-compact` command and the `pi-hot-compact` settings block keep their name.
+
+Then set the trigger with pi's own per-model override (or `/hot-compact threshold 75%`).
+`reserveTokens` is what pi keeps free, so 25% of a 524,288 window compacts at 75%, leaving room to
+write the summary:
 
 ```json
 {
-  "packages": ["../../github/gunchev/pi-hot-compact"],
   "compaction": {
     "modelOverrides": {
       "halogen-flash-server/halogen-qwen3.8-flash-next": { "reserveTokens": 131072 }
@@ -395,7 +402,7 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ```sh
 npm install --ignore-scripts   # pi 1.4.0 as a dev dependency, for convertToLlm and the reference encoder
 npm test                       # node --test, Node 24 (TypeScript type stripping)
-make help                      # the other targets: link to the installed pi, compact-check, clean
+make help                      # the other targets: link to the installed pi, compact-check, pack, publish, clean
 ```
 
 The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if
