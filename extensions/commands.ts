@@ -79,12 +79,14 @@ const secs = (ms: number) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)}m${Math.
 
 /**
  * Price a usage split the way pi-ai's `calculateCost` does, including the model's
- * long-context cost tiers and its 1-hour cache writes. The rates are per million tokens.
+ * long-context cost tiers, its 1-hour cache writes and the `totalFromProvider` marker
+ * (false: this total was computed here, not reported by the provider). The rates are
+ * per million tokens.
  */
 export function costFor(
 	model: any,
-	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number },
-): { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } {
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number; imageOutput?: number },
+): { input: number; output: number; cacheRead: number; cacheWrite: number; total: number; totalFromProvider: boolean } {
 	const base = model?.cost ?? {};
 	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 	let rates = base;
@@ -97,12 +99,19 @@ export function costFor(
 	}
 	const longWrite = usage.cacheWrite1h ?? 0;
 	const shortWrite = Math.max(0, usage.cacheWrite - longWrite);
+	// Image tokens are priced apart, as pi-ai does; without the provider's split, all
+	// output counts as image tokens so the image price never undercharges.
+	const imageRate = base.imageOutput;
+	const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
 	const cost = {
 		input: ((rates.input ?? 0) / 1e6) * usage.input,
-		output: ((rates.output ?? 0) / 1e6) * usage.output,
+		// The association matters: pi-ai multiplies first and divides once, and the tests
+		// compare the floating-point result bit for bit.
+		output: ((rates.output ?? 0) * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1e6,
 		cacheRead: ((rates.cacheRead ?? 0) / 1e6) * usage.cacheRead,
 		cacheWrite: ((rates.cacheWrite ?? 0) * shortWrite + (rates.input ?? 0) * 2 * longWrite) / 1e6,
 		total: 0,
+		totalFromProvider: false,
 	};
 	cost.total = cost.input + cost.output + cost.cacheRead + cost.cacheWrite;
 	return cost;

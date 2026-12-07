@@ -357,7 +357,7 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ## How it stays exact
 
 - `before_provider_request` gives the exact JSON body of each agent request; the last one is kept.
-  Pi's own summarization requests do not reach this hook in pi 1.4.0: they call
+  Pi's own summarization requests do not reach this hook in pi 1.8.0: they call
   `agent.streamFunction` directly, without `onPayload`. The `PI_SUMMARIZER_SYSTEM` check is a
   defensive guard for a pi that routes them through the hook; on `anthropic-messages` it also
   checks the top-level `system` field, where the summarizer prompt would sit. If
@@ -400,7 +400,7 @@ Each fallback says why, in the UI or on stderr in `pi -p`.
 ## Development
 
 ```sh
-npm install --ignore-scripts   # pi 1.4.0 as a dev dependency, for convertToLlm and the reference encoder
+npm install --ignore-scripts   # pi 1.8.0 as a dev dependency, for convertToLlm and the reference encoder
 npm test                       # node --test, Node 24 (TypeScript type stripping)
 make help                      # the other targets: link to the installed pi, compact-check, pack, publish, clean
 ```
