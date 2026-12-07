@@ -1,6 +1,6 @@
 {
   "name": "pi-kv-compact",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pi compaction summaries that reuse the conversation's KV cache instead of re-sending it as text",
   "keywords": ["pi-package", "compaction", "kv-cache", "llama.cpp"],
   "author": "Doncho N. Gunchev <dgunchev@gmail.com>",
