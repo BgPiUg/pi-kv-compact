@@ -339,7 +339,13 @@ function isResend(previous: any, next: any): boolean {
 function encodeSince(ctx: any, api: string | undefined): any[] {
 	const messages = convertToLlm(state.since);
 	return api === "anthropic-messages"
-		? encodeAnthropicMessages(messages, { images: imagesSent(ctx), allowEmptySignature: compatFlag(ctx?.model, "allowEmptySignature") })
+		? encodeAnthropicMessages(messages, {
+				images: imagesSent(ctx),
+				allowEmptySignature: compatFlag(ctx?.model, "allowEmptySignature"),
+				provider: ctx?.model?.provider,
+				api: ctx?.model?.api,
+				model: ctx?.model?.id,
+			})
 		: encodeMessages(messages, encoderOptions(ctx));
 }
 
@@ -592,21 +598,25 @@ const ANTHROPIC_UNSUPPORTED_COMPAT = [
  */
 function compatFlag(model: any, flag: string): boolean {
 	const own = model?.compat?.[flag];
-	if (own !== undefined) return Boolean(own);
+	// pi-ai resolves these with `??`: an explicit null is unset, not false.
+	if (own !== undefined && own !== null) return Boolean(own);
 	const deepSeek = model?.provider === "deepseek" || String(model?.baseUrl ?? "").toLowerCase().includes("deepseek.com");
 	return flag === "requiresReasoningContentOnAssistantMessages" && deepSeek;
 }
 
 /**
  * The model fields `encodeMessages` has to be given to match what pi sends for this model:
- * the images rule, `model.reasoning`, `model.provider` (the opencode-go rename) and the
- * DeepSeek `reasoning_content` flag, detected the way pi-ai detects it.
+ * the images rule, `model.reasoning`, `model.provider` (the opencode-go rename), `model.api` and
+ * `model.id` (pi-ai's same-model check on thinking blocks) and the DeepSeek
+ * `reasoning_content` flag, detected the way pi-ai detects it.
  */
 function encoderOptions(ctx: any): EncodeOptions {
 	return {
 		images: imagesSent(ctx),
 		reasoning: Boolean(ctx?.model?.reasoning),
 		provider: ctx?.model?.provider,
+		api: ctx?.model?.api,
+		model: ctx?.model?.id,
 		requiresReasoningContentOnAssistantMessages: compatFlag(ctx?.model, "requiresReasoningContentOnAssistantMessages"),
 	};
 }

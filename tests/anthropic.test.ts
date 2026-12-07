@@ -71,8 +71,9 @@ async function piMessages(messages: any[], model: any = PI_MODEL): Promise<any[]
 /** Through JSON, so an absent key and one set to undefined are the same thing. */
 const plain = (value: any) => JSON.parse(JSON.stringify(value ?? null));
 
-async function sameAsPiAi(messages: any[], opts = {}, label: string) {
-	assert.deepEqual(plain(encodeAnthropicMessages(messages, opts)), await piMessages(messages), label);
+async function sameAsPiAi(messages: any[], opts = {}, label: string, model: any = PI_MODEL) {
+	const identity = { provider: model.provider, api: model.api, model: model.id };
+	assert.deepEqual(plain(encodeAnthropicMessages(messages, { ...identity, ...opts })), await piMessages(messages, model), label);
 }
 
 // pi's own message shapes. Assistant turns carry the model they came from, as pi writes them:
@@ -123,6 +124,14 @@ describe("anthropic encoder against pi-ai's convertMessages", () => {
 			],
 			{},
 			"signed thinking",
+		);
+	});
+
+	it("drops thinking from another model, as pi-ai's transformMessages does", async () => {
+		await sameAsPiAi(
+			[user("q"), asst([{ type: "thinking", thinking: "another model's thought", thinkingSignature: "foreign-sig" }, { type: "text", text: "answer" }], { provider: "other", model: "other-model" })],
+			{},
+			"foreign thinking",
 		);
 	});
 

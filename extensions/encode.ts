@@ -75,8 +75,26 @@ export interface EncodeOptions {
 	reasoning?: boolean;
 	/** `model.provider`. */
 	provider?: string;
+	/** `model.api`, for pi-ai's same-model check on thinking blocks. */
+	api?: string;
+	/** `model.id`, for pi-ai's same-model check on thinking blocks. */
+	model?: string;
 	/** `compat.requiresReasoningContentOnAssistantMessages`. */
 	requiresReasoningContentOnAssistantMessages?: boolean;
+}
+
+/**
+ * pi-ai's `isSameModel` in `transformMessages`: a thinking block is kept only when the
+ * assistant message came from the model being asked, since a signature is valid only for the
+ * model that produced it. A field left out of `opts` is not compared, so a caller that knows
+ * only part of the identity keeps the old behavior.
+ */
+export function isSameModel(msg: any, opts: { provider?: string; api?: string; model?: string }): boolean {
+	return (
+		(opts.provider === undefined || msg.provider === opts.provider) &&
+		(opts.api === undefined || msg.api === opts.api) &&
+		(opts.model === undefined || msg.model === opts.model)
+	);
 }
 
 function encodeAssistant(msg: any, opts: EncodeOptions): any | undefined {
@@ -85,7 +103,8 @@ function encodeAssistant(msg: any, opts: EncodeOptions): any | undefined {
 		.filter((b: any) => b.type === "text" && b.text.trim().length > 0)
 		.map((b: any) => sanitize(b.text))
 		.join("");
-	const allThinking = msg.content.filter((b: any) => b.type === "thinking");
+	// pi-ai's transformMessages drops thinking from another model before convertMessages sees it.
+	const allThinking = isSameModel(msg, opts) ? msg.content.filter((b: any) => b.type === "thinking") : [];
 	const thinking = allThinking.filter((b: any) => b.thinking.trim().length > 0);
 	const calls = msg.content.filter((b: any) => b.type === "toolCall");
 	if (calls.some((c: any) => c.thoughtSignature)) throw new Unencodable("tool call with thoughtSignature");

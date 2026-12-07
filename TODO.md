@@ -1,17 +1,10 @@
 # TODO
 
-Open review leftovers (all minor, none reachable today):
+Not yet seen live:
 
-- **Anthropic F2:** thinking produced by a different model is replayed as thinking instead of
-  being dropped. Unreachable: a model change falls back.
-- **DeepSeek F1:** `compatFlag` treats an explicit `null` compat value as false, where pi-ai
-  treats it as unset (and falls through to detection). It needs a hand-written `models.json` to
-  hit, and costs cache reuse, not correctness.
-- **DeepSeek F3:** the encoder does not mirror pi-ai's cross-model thinking drop. Also
-  unreachable.
-
-Not yet seen live: a DeepSeek summary that reasons, a compaction after a long thinking history,
-and a `pi-workflow-research` run on these models.
+- a `pi-workflow-research` run on these models;
+- a hot Anthropic compaction: `opencode-go/claude-haiku-5-5` falls back on
+  `supportsMidConvoEffort`, and the direct Claude models tried are disabled for this account.
 
 ## How to verify
 

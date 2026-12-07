@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { encodeMessages, sanitize, Unencodable } from "../extensions/encode.ts";
 import { cachedTokens } from "../extensions/request.ts";
 
@@ -93,6 +94,16 @@ describe("encodeMessages matches pi-ai's convertMessages", () => {
 			assert.deepEqual(encodeMessages(tail), whole.slice(whole.length - encodeMessages(tail).length));
 		});
 	}
+});
+
+describe("encodeMessages mirrors pi-ai's cross-model rules", () => {
+	it("drops thinking from another model, as transformMessages does", () => {
+		const foreign = assistant([thinking("another model's thought"), { type: "text", text: "answer" }], "stop", { ...MODEL, provider: "other", id: "other" });
+		const opts = { reasoning: true, provider: MODEL.provider, api: MODEL.api, model: MODEL.id };
+		const theirs = convertMessages(MODEL as any, { messages: transformMessages([foreign], MODEL as any) } as any, {} as any, {});
+		assert.deepEqual(encodeMessages([foreign], opts), theirs);
+		assert.deepEqual(encodeMessages([foreign], opts), [{ role: "assistant", content: "answer" }]);
+	});
 });
 
 /**

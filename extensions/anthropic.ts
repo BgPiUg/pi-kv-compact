@@ -16,7 +16,7 @@
  */
 
 import { costFor, fmt } from "./commands.ts";
-import { sanitize, Unencodable } from "./encode.ts";
+import { isSameModel, sanitize, Unencodable } from "./encode.ts";
 import type { SummaryOutcome } from "./request.ts";
 import { streamSse } from "./request.ts";
 
@@ -28,6 +28,10 @@ export interface AnthropicEncodeOptions {
 	images?: boolean;
 	/** `compat.allowEmptySignature`: keep a thinking block with an empty signature as thinking. */
 	allowEmptySignature?: boolean;
+	/** `model.provider`, `model.api` and `model.id`, for pi-ai's same-model check on thinking. */
+	provider?: string;
+	api?: string;
+	model?: string;
 }
 
 function imageBlock(item: any): any {
@@ -60,11 +64,14 @@ function encodeUser(msg: any, images: boolean): any | undefined {
  */
 function encodeAssistant(msg: any, opts: AnthropicEncodeOptions): any | undefined {
 	const blocks: any[] = [];
+	const sameModel = isSameModel(msg, opts);
 	for (const block of msg.content) {
 		if (block.type === "text") {
 			if (String(block.text ?? "").trim().length === 0) continue;
 			blocks.push({ type: "text", text: sanitize(String(block.text)) });
 		} else if (block.type === "thinking") {
+			// pi-ai's transformMessages drops thinking from another model before convertMessages.
+			if (!sameModel) continue;
 			if (block.redacted) {
 				blocks.push({ type: "redacted_thinking", data: block.thinkingSignature });
 				continue;

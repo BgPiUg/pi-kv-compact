@@ -29,6 +29,9 @@ const payload = () => ({
 });
 const finalReply = {
 	role: "assistant",
+	api: "openai-completions",
+	provider: "p1",
+	model: "m1",
 	content: [
 		{ type: "thinking", thinking: "It has 2 lines.", thinkingSignature: "reasoning_content" },
 		{ type: "text", text: "a.txt has 2 lines." },
@@ -683,6 +686,16 @@ describe("falls back to pi's compaction", () => {
 		assert.deepEqual(body.messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." });
 		assert.deepEqual(Object.keys(body.messages[2]), ["role", "content", "reasoning_content"]);
 	});
+	it("treats an explicit null compat value as unset, as pi-ai's ?? does", async () => {
+		const { handlers } = wire();
+		const c = ctx({ model: { ...ctx().model, baseUrl: "https://api.deepseek.com/v1", reasoning: true, compat: { requiresReasoningContentOnAssistantMessages: null } } });
+		handlers.get("before_provider_request")!({ payload: payload() }, c);
+		handlers.get("message_end")!({ message: plainReply }, c);
+		const { impl, calls } = goodStream();
+		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.ok(result?.compaction, c.messages.join("\n"));
+		assert.deepEqual(summaryBody(calls).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "" }, "null falls through to the DeepSeek detection");
+	});
 	it("sends no reasoning_content for a DeepSeek URL whose own compat turns the flag off", async () => {
 		const { handlers } = wire();
 		const c = ctx({ model: { ...ctx().model, baseUrl: "https://api.deepseek.com/v1", reasoning: true, compat: { requiresReasoningContentOnAssistantMessages: false } } });
@@ -701,7 +714,7 @@ describe("falls back to pi's compaction", () => {
 		const go = ctx({ model: { ...ctx().model, provider: "opencode-go", baseUrl: "https://opencode.ai/inference/go/v1", reasoning: true } });
 		const { handlers: h1 } = wire();
 		h1.get("before_provider_request")!({ payload: payload() }, go);
-		h1.get("message_end")!({ message: signed }, go);
+		h1.get("message_end")!({ message: { ...signed, provider: "opencode-go", model: go.model.id } }, go);
 		const { impl: i1, calls: c1 } = goodStream();
 		assert.ok((await hotCompact(compactEvent(), go, SETTINGS, i1))?.compaction, go.messages.join("\n"));
 		assert.deepEqual(summaryBody(c1).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." });
@@ -1109,7 +1122,7 @@ describe("encoding check against the next request", () => {
 		// and count a difference where there is none.
 		const { handlers } = wire();
 		const c = ctx({ model: { ...ctx().model, provider: "opencode-go", baseUrl: "https://opencode.ai/inference/go/v1", reasoning: true } });
-		const signed = { ...finalReply, content: [{ type: "thinking", thinking: "It has 2 lines.", thinkingSignature: "reasoning" }, { type: "text", text: "a.txt has 2 lines." }] };
+		const signed = { ...finalReply, provider: c.model.provider, model: c.model.id, content: [{ type: "thinking", thinking: "It has 2 lines.", thinkingSignature: "reasoning" }, { type: "text", text: "a.txt has 2 lines." }] };
 		handlers.get("before_provider_request")!({ payload: payload() }, c);
 		handlers.get("message_end")!({ message: signed }, c);
 		const asPiSends = { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." };
