@@ -30,7 +30,7 @@ help:
 	@echo "    compact-check:      forced /compact on a real model through pi (required: MODEL=provider/id,"
 	@echo "                        optional: ARGS=...), PAID unless ARGS has --mock or --local"
 	@echo "    halogen-check:      compact-check on $(HALOGEN), cut at pi's point"
-	@echo "                        and again with summarize_kept, for the README's figures"
+	@echo "                        and again with summarize_kept, for docs/measurements.md's figures"
 	@echo
 	@echo "    graph:              refresh the trail graph (.trail/cache/) after big code changes"
 	@echo

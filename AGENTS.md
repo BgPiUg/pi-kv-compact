@@ -65,7 +65,7 @@ evidence: a test or script that shows the claimed failure through pi's real code
   tool-call `thoughtSignature`.
 - **A mid-conversation `system` message (tools added or removed) makes the hot path fall
   back.** This is correct: the captured request's tool list is stale, and pi-ai folds such
-  messages into the start of the prompt. The README lists it, and a test covers it.
+  messages into the start of the prompt. docs/fallbacks.md lists it, and a test covers it.
 - **The `pi-hot-compact` settings block is read from the global settings.json only.** This is
   intentional and documented: `/hot-compact` writes the global file, and a project override
   would hide its writes.
@@ -79,7 +79,7 @@ evidence: a test or script that shows the claimed failure through pi's real code
   holds the whole conversation, so the excerpts disclose nothing new, and they make
   `/hot-compact status` useful.
 - **A later extension that replaces the request body isn't seen.** `before_provider_request`
-  only shows the body as it is when this handler runs; nothing later is observable. The README
+  only shows the body as it is when this handler runs; nothing later is observable. docs/how-it-works.md
   documents this.
 - **`finish_reason: null`, or a missing one, falls back.** This matches pi-ai, which throws
   "Stream ended without finish_reason". `"stop"` and `"end"` are accepted.
