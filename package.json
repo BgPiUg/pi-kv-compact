@@ -1,6 +1,6 @@
 {
   "name": "pi-kv-compact",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Pi compaction summaries that reuse the conversation's KV cache instead of re-sending it as text",
   "keywords": [
     "pi-package",
