@@ -308,6 +308,13 @@ describe("the anthropic summary body", () => {
 		assert.equal(added, 0, "the appended messages carry no breakpoint");
 	});
 
+	it("takes the payload's betas out of the body, where the SDK would not send them", () => {
+		const payload = { ...capturedPayload(), betas: ["interleaved-thinking-2025-05-14"] };
+		const body = buildAnthropicSummaryBody(payload, [user("x")], "SUMMARIZE", { maxTokens: 4096 });
+		assert.equal("betas" in body, false);
+		assert.deepEqual(payload.betas, ["interleaved-thinking-2025-05-14"], "the captured payload is not mutated");
+	});
+
 	function toolResultAsAnthropic() {
 		return { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_2", content: "out", is_error: false }] };
 	}
@@ -981,6 +988,20 @@ describe("against mock_llm --engine anthropic", () => {
 		assert.ok(summaryRequest.usage.cache_read_input_tokens > 0);
 		assert.equal((result as any).compaction.usage.cacheRead, summaryRequest.usage.cache_read_input_tokens);
 		assert.match(state.last!, /reused \d+ of \d+ prompt tokens/);
+	});
+
+	it("sends the payload's betas as anthropic-beta, not in the body", async () => {
+		const payload = { ...warmPayload(), betas: ["interleaved-thinking-2025-05-14"] };
+		await warm(payload);
+		const { handlers } = wire();
+		const c = anthropicCtx({ model: { ...anthropicCtx().model, baseUrl: mock.url } });
+		handlers.get("before_provider_request")!({ payload }, c);
+		handlers.get("message_end")!({ message: user("what now?") }, c);
+		const result = await hotCompact(compactEvent(), c, SETTINGS);
+		assert.ok(result, state.last);
+		const sent = (await mock.requests()).at(-1);
+		assert.equal(sent.body.betas, undefined, "betas is an SDK parameter, not a body field");
+		assert.match(sent.headers["anthropic-beta"] ?? "", /interleaved-thinking-2025-05-14/);
 	});
 
 	it("appends only the new turns: the prefix the mock cached is untouched", async () => {

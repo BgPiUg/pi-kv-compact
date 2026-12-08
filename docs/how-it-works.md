@@ -76,7 +76,7 @@ and invites the same mistakes. `drop_retried_failures: false` turns this off.
   request can land on a slot without the cache. On `anthropic-messages` the fresh key goes out as a
   bare `x-api-key` rather than a bearer token, and the captured `anthropic-version` is kept: the
   cached prefix was written under it. An `anthropic-beta` set in the provider's own headers is
-  replayed too; one that pi-ai derives inside the SDK never reaches `before_provider_headers`, so
-  the replay lacks it and a model that needs it falls back with "summary request failed".
+  replayed too; pi-ai's own betas arrive in the captured payload as `betas`, and the replay sends
+  them as the `anthropic-beta` header rather than as a body field.
 - Pi carries file lists over only from its own summaries, so the extension merges the previous
   compaction's `readFiles`/`modifiedFiles` itself and appends them as pi does.

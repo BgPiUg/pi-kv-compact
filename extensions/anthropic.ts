@@ -176,7 +176,10 @@ export function encodeAnthropicMessages(messages: any[], opts: AnthropicEncodeOp
  * with the turn that is already there rather than starting a new one.
  */
 export function buildAnthropicSummaryBody(payload: any, appended: any[], instruction: string, opts: { maxTokens: number }): any {
-	const messages = [...payload.messages, ...appended];
+	// `betas` is an SDK parameter (sent as the anthropic-beta header), not a body field: replaying
+	// the captured payload raw would make the API reject it as an extra input.
+	const { betas: _betas, ...captured } = payload;
+	const messages = [...captured.messages, ...appended];
 	const last = messages[messages.length - 1];
 	if (last?.role === "user") {
 		const content = typeof last.content === "string" ? [{ type: "text", text: last.content }] : [...last.content];
@@ -185,7 +188,20 @@ export function buildAnthropicSummaryBody(payload: any, appended: any[], instruc
 	} else {
 		messages.push({ role: "user", content: instruction });
 	}
-	return { ...payload, messages, max_tokens: opts.maxTokens, stream: true };
+	return { ...captured, messages, max_tokens: opts.maxTokens, stream: true };
+}
+
+/**
+ * The `anthropic-beta` header for the summary request: the betas pi-ai passed in the captured
+ * payload, which the SDK would have sent as this header, plus any beta already in the captured
+ * headers, duplicates dropped.
+ */
+export function anthropicBetaHeader(payload: any, captured: Record<string, string | null>): string | undefined {
+	const header = Object.entries(captured).find(([name]) => name.toLowerCase() === "anthropic-beta")?.[1];
+	const betas = [...(header ? String(header).split(",") : []), ...(Array.isArray(payload?.betas) ? payload.betas.map(String) : [])]
+		.map((beta) => beta.trim())
+		.filter((beta) => beta.length > 0);
+	return betas.length > 0 ? [...new Set(betas)].join(",") : undefined;
 }
 
 /** The messages endpoint. `?beta=true` is what the Anthropic SDK sends on every request. */

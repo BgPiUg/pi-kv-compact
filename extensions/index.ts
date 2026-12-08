@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir, costFor, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, RESULT_ENTRY, resultEntry, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
 import {
+	anthropicBetaHeader,
 	anthropicCachedTokens,
 	anthropicMessagesUrl,
 	anthropicStopProblem,
@@ -778,6 +779,11 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	const path = api === "anthropic-messages" ? anthropicPath : openaiPath;
 	const base = (auth.baseUrl ?? model.baseUrl).replace(/\/+$/, "");
 	const headers = path.headers(state.headers, auth);
+	// pi-ai's betas are an SDK parameter; the raw replay has to send them as the header instead.
+	if (api === "anthropic-messages") {
+		const beta = anthropicBetaHeader(sent, state.headers);
+		if (beta) headers["anthropic-beta"] = beta;
+	}
 	// Only reasoning "off" needs to know the server (see reasoningOff in request.ts).
 	const server = settings.reasoning === "off" ? await probeLlamaCpp(base, model.id, headers, fetchImpl, event.signal) : undefined;
 	const body = path.body(sent, appended, instruction, { maxTokens, reasoning: settings.reasoning, llamaCpp: server?.value ?? false });
