@@ -829,7 +829,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	// The summary is model output: it goes to the transcript, so terminal sequences are stripped
 	// here too, before it is stored.
 	const text = terminalSafe(outcome.text.trim(), true);
-	if (text.length === 0) return fallBack(ctx, "the summary came back empty");
+	if (text.trim().length === 0) return fallBack(ctx, "the summary came back empty");
 
 	const files = collectFiles(prep, event.branchEntries);
 	const cached = path.cached(outcome);

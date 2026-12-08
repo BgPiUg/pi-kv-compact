@@ -444,6 +444,20 @@ describe("hot compaction", () => {
 		assert.match(summary, /## Goal\nok red/);
 	});
 
+	it("falls back when the summary is only control characters", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const blank = sse([
+			{ choices: [{ delta: { content: "\u0007\u0007" } }] },
+			{ choices: [{ delta: {}, finish_reason: "stop" }] },
+			"[DONE]",
+		]);
+		const result = await hotCompact(compactEvent(), c, SETTINGS, blank.impl);
+		assert.equal(result, undefined);
+		assert.match(c.messages.at(-1) ?? "", /the summary came back empty/);
+	});
+
 	it("asks for an update when there is a previous summary, with any extra focus", () => {
 		assert.match(summaryInstruction(true, "the parser"), /begins with a summary of earlier, compacted work/);
 		assert.match(summaryInstruction(true, "the parser"), /Additional focus: the parser$/);
