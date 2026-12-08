@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.4 (2026-12-08)
+
+- Credential-looking captured headers beyond the named set (`cf-aig-authorization`,
+  `x-amz-security-token`, ...) are not replayed either.
+- The summary text is stripped of terminal sequences before it is stored.
+- A changed API, not only model or provider, falls back to pi's compaction.
+- A session identity that cannot be read is reported as unknown, not as another
+  session.
+
 ## 0.1.3 (2026-12-08)
 
 - The summary request does not follow redirects, so the conversation and its headers

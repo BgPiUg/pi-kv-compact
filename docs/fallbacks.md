@@ -7,8 +7,9 @@ It returns nothing, and pi compacts as usual, when:
   the session tree (`/tree`): a fresh `pi -p` that compacts before its first request, or a second
   compaction with no request in between. Pi also checks after each run, in the same process, so a session normally compacts at the end
   of the run that crossed the trigger, while the cache is warm;
-- the captured request belongs to another session in this process (a subagent's);
-- the model or its provider changed since the captured request, or its API is neither
+- the captured request belongs to another session in this process (a subagent's), or the current
+  session cannot be named to check it;
+- the model, its provider or its API changed since the captured request, or its API is neither
   `openai-completions` nor `anthropic-messages`;
 - `reasoning: "off"` is set on an `anthropic-messages` model: turning thinking off there means
   rewriting the captured `thinking` block, and the cache is keyed on the whole rendered prompt,

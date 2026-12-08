@@ -539,6 +539,13 @@ const PER_MESSAGE_HEADERS = new Set(["content-length", "host", "connection", "ke
 const CAPTURED_CREDENTIALS = new Set(["authorization", "proxy-authorization", "cookie", "cookie2", "x-api-key", "api-key", "x-goog-api-key"]);
 
 /**
+ * A captured header whose name says it carries a credential (`cf-aig-authorization`,
+ * `x-amz-security-token`, `private-token`, ...): the denylist cannot name every provider's, so the
+ * name is judged too. Only the capture is filtered; the fresh auth headers are not.
+ */
+const CREDENTIAL_NAME = /(^|[-_])(authorization|auth|token|secret|password|credential|api-key|apikey|access-key|private-key)([-_]|$)/i;
+
+/**
  * The summary request's headers: the model's key as a default, as the OpenAI client pi uses
  * sets it, then the captured request's routing and attribution headers without any credential
  * ({@link CAPTURED_CREDENTIALS}), then the model's freshly resolved ones, which win (a provider
@@ -560,7 +567,7 @@ export function summaryHeaders(
 		for (const [k, v] of Object.entries(source)) {
 			const name = k.toLowerCase();
 			// Possibly expired, and never needed: only the freshly resolved credentials count.
-			if (!fresh && CAPTURED_CREDENTIALS.has(name)) continue;
+			if (!fresh && (CAPTURED_CREDENTIALS.has(name) || CREDENTIAL_NAME.test(name))) continue;
 			if (v === null || v === undefined) delete headers[name];
 			else headers[name] = String(v);
 		}
@@ -742,11 +749,19 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, 'reasoning "off" is not implemented for anthropic-messages');
 	}
 	const sessionId = sessionOf(ctx);
-	if (state.sessionId !== sessionId) return fallBack(ctx, "the captured request is another session's");
+	if (state.sessionId !== sessionId) {
+		return fallBack(
+			ctx,
+			state.sessionId === undefined || sessionId === undefined
+				? `the session identity is unknown (${state.sessionId ?? "?"} → ${sessionId ?? "?"})`
+				: "the captured request is another session's",
+		);
+	}
 	const compat = (api === "anthropic-messages" ? ANTHROPIC_UNSUPPORTED_COMPAT : UNSUPPORTED_COMPAT).filter((flag) => compatFlag(model, flag));
 	if (compat.length > 0) return fallBack(ctx, `compat ${compat.join(", ")} is not reproduced`);
-	if (payload.model !== model.id || state.provider !== model.provider) {
-		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
+	if (payload.model !== model.id || state.provider !== model.provider || state.api !== model.api) {
+		const wire = state.api !== model.api ? `, ${state.api ?? "?"} → ${model.api}` : "";
+		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id}${wire})`);
 	}
 	const prep = event.preparation;
 	// The room the window leaves over the context pi is about to compact, less what pi keeps free
@@ -811,7 +826,10 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	}
 	const problem = path.stopProblem(outcome, maxTokens);
 	if (problem) return fallBack(ctx, problem);
-	const text = outcome.text.trim();
+	// The summary is model output: it goes to the transcript, so terminal sequences are stripped
+	// here too, before it is stored.
+	const text = terminalSafe(outcome.text.trim(), true);
+	if (text.length === 0) return fallBack(ctx, "the summary came back empty");
 
 	const files = collectFiles(prep, event.branchEntries);
 	const cached = path.cached(outcome);
@@ -828,7 +846,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 	notify(ctx, state.last);
 	return {
 		compaction: {
-			summary: text + formatFileOperations(files.readFiles, files.modifiedFiles),
+			summary: terminalSafe(text + formatFileOperations(files.readFiles, files.modifiedFiles), true),
 			firstKeptEntryId: prep.firstKeptEntryId,
 			tokensBefore: prep.tokensBefore,
 			usage: path.usage(outcome, cached, model),

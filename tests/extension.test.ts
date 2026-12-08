@@ -429,6 +429,21 @@ describe("hot compaction", () => {
 		}
 	});
 
+	it("strips terminal escapes from the summary it stores", async () => {
+		const { handlers } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const hostile = sse([
+			{ choices: [{ delta: { content: "## Goal\n\u001b]52;c;Y2xpcA==\u0007ok \u001b[31mred\u001b[0m" } }] },
+			{ choices: [{ delta: {}, finish_reason: "stop" }] },
+			"[DONE]",
+		]);
+		const result = await hotCompact(compactEvent(), c, SETTINGS, hostile.impl);
+		const summary = result.compaction.summary as string;
+		assert.equal(summary.includes("\u001b"), false, JSON.stringify(summary));
+		assert.match(summary, /## Goal\nok red/);
+	});
+
 	it("asks for an update when there is a previous summary, with any extra focus", () => {
 		assert.match(summaryInstruction(true, "the parser"), /begins with a summary of earlier, compacted work/);
 		assert.match(summaryInstruction(true, "the parser"), /Additional focus: the parser$/);
@@ -446,6 +461,12 @@ describe("hot compaction", () => {
 				"Proxy-Authorization": "Basic stale",
 				Cookie: "sid=stale",
 				"X-Goog-Api-Key": "stale-google",
+				"X-Amz-Security-Token": "aws-stale",
+				"Cf-Aig-Authorization": "cf-stale",
+				"X-Auth-Token": "auth-stale",
+				"Private-Token": "gl-stale",
+				"Cf-Access-Token": "cf-access-stale",
+				"X-Request-Id": "req-1",
 				"Content-Length": "99999",
 			},
 		}, c);
@@ -461,6 +482,7 @@ describe("hot compaction", () => {
 		assert.deepEqual(calls[0].init.headers, {
 			"content-type": "application/json",
 			"x-session-affinity": "abc",
+			"x-request-id": "req-1",
 			"x-model": "1",
 			authorization: "Bearer k",
 		});
@@ -811,11 +833,16 @@ describe("falls back to pi's compaction", () => {
 	});
 	it("when the current session cannot be named, rather than trusting the capture", async () => {
 		const session = (id: string) => ({ sessionManager: { getSessionId: () => id } });
-		await fallsBack(/another session's/, (h, c) => {
+		await fallsBack(/session identity is unknown \(main → \?\)/, (h, c) => {
 			captureTurn(h, { ...c, ...session("main") });
 			return c;
 		});
 	});
+	it("after an API switch with the same model", () =>
+		fallsBack(/model changed \(p1\/m1 → p1\/m1, openai-completions → anthropic-messages\)/, (h, c) => {
+			captureTurn(h, c);
+			return { ...c, model: { ...c.model, api: "anthropic-messages" } };
+		}));
 	it("for a DeepSeek URL, whose compat pi-ai detects without model.compat", async () => {
 		// The flag is reproduced now, so a DeepSeek URL compacts hot rather than falling back, and the
 		// assistant message it sends carries reasoning_content as the last key. The mock-backed check
