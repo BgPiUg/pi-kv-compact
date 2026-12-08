@@ -11,7 +11,7 @@
  * unencodable message, an error), it returns nothing and pi's own compaction runs.
  */
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
+import { Box, replaceControlCharacters, stripTerminalSequences, Text } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir, costFor, describeCap, describeThreshold, FALLBACK_ENTRY, fmt, HELP, parseThreshold, piSetting, RESULT_ENTRY, resultEntry, SUBCOMMANDS, sessionStats, setThreshold, summaryCap, threshold } from "./commands.ts";
@@ -267,17 +267,27 @@ export function splitOutput(
 	return { summaryTokens, reasoningTokens, reasoningChars, reasoningLabel };
 }
 
+/**
+ * Untrusted text for the terminal: ANSI/OSC/APC sequences first, then control characters.
+ * `multiline` keeps line breaks, since a notification may be a whole status report.
+ */
+function terminalSafe(text: unknown, multiline = false): string {
+	const clean = stripTerminalSequences(String(text ?? ""));
+	return multiline ? clean.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, " ") : replaceControlCharacters(clean);
+}
+
 function notify(ctx: any, message: string, level: "info" | "warning" | "error" = "info"): void {
+	const safe = terminalSafe(message, true);
 	try {
 		if (ctx?.hasUI && typeof ctx.ui?.notify === "function") {
-			ctx.ui.notify(message, level);
+			ctx.ui.notify(safe, level);
 			return;
 		}
 	} catch {
 		// A stale ctx: fall through to stderr.
 	}
 	// Headless (pi -p): stdout is pi's, stderr is free.
-	console.error(`[hot-compact] ${message}`);
+	console.error(`[hot-compact] ${safe}`);
 }
 
 /** Module state: one session per process. Exported for tests. */
@@ -295,6 +305,8 @@ export const state = {
 	pendingHeaders: {} as Record<string, string | null>,
 	/** Messages that ended after `payload` was sent: what the hot request must append. */
 	since: [] as any[],
+	/** The serialized `payload.messages`, kept so the re-send check serializes once per request. */
+	payloadJson: undefined as string | undefined,
 	checks: { ok: 0, mismatched: 0, unencodable: 0, firstMismatch: undefined as string | undefined },
 	last: undefined as string | undefined,
 };
@@ -308,6 +320,7 @@ function forgetRequest(): void {
 	state.headers = {};
 	state.pendingHeaders = {};
 	state.since = [];
+	state.payloadJson = undefined;
 }
 
 export function resetState(): void {
@@ -328,12 +341,6 @@ function isAgentPayload(payload: any): boolean {
 	const systemText =
 		typeof system === "string" ? system : Array.isArray(system) ? system.map((block: any) => block?.text ?? "").join("") : "";
 	return !systemText.startsWith(PI_SUMMARIZER_SYSTEM);
-}
-
-/** Whether `next` sends the same messages as the captured payload: a re-send, not a new turn. */
-function isResend(previous: any, next: any): boolean {
-	if (!previous || previous.messages.length !== next.messages.length) return false;
-	return JSON.stringify(previous.messages) === JSON.stringify(next.messages);
 }
 
 /** The encoder for this extension's own messages, on the path the captured payload is on. */
@@ -436,11 +443,12 @@ let appendEntry: ((customType: string, data: any) => void) | undefined;
  * prefills all of it again, which is the cost this extension exists to avoid.
  */
 function fallBack(ctx: any, why: string): undefined {
-	state.last = `fell back to pi's compaction: ${why}`;
-	notify(ctx, `${why}; using pi's compaction`);
+	const reason = terminalSafe(why);
+	state.last = `fell back to pi's compaction: ${reason}`;
+	notify(ctx, `${reason}; using pi's compaction`);
 	try {
 		appendEntry?.(FALLBACK_ENTRY, {
-			reason: why,
+			reason,
 			rows: [
 				"unless another extension compacts, pi re-sends the conversation as text and the server prefills it again",
 				`model ${ctx?.model?.provider ?? "?"}/${ctx?.model?.id ?? "?"}`,
@@ -494,7 +502,7 @@ export async function probeLlamaCpp(
 	};
 	let response: Response;
 	try {
-		response = await fetchImpl(`${base}/models`, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+		response = await fetchImpl(`${base}/models`, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "error" });
 	} catch (error) {
 		// A list that takes over 5 s would cost that much on every compaction; a refused
 		// connection is quick, and the server may be back next time.
@@ -524,15 +532,21 @@ export async function probeLlamaCpp(
 const PER_MESSAGE_HEADERS = new Set(["content-length", "host", "connection", "keep-alive", "transfer-encoding"]);
 
 /**
+ * Captured headers that carry a credential. The fresh auth resolution is the only source for
+ * these: a captured copy may be expired, and replaying it would forward a secret the summary
+ * request does not need.
+ */
+const CAPTURED_CREDENTIALS = new Set(["authorization", "proxy-authorization", "cookie", "cookie2", "x-api-key", "api-key", "x-goog-api-key"]);
+
+/**
  * The summary request's headers: the model's key as a default, as the OpenAI client pi uses
- * sets it, then the captured request's headers (pi's routing and attribution headers) without
- * its credentials, then the model's freshly resolved ones, which win (a provider may
- * authenticate with its own `Authorization` header). Names are lower-cased so a captured
+ * sets it, then the captured request's routing and attribution headers without any credential
+ * ({@link CAPTURED_CREDENTIALS}), then the model's freshly resolved ones, which win (a provider
+ * may authenticate with its own `Authorization` header). Names are lower-cased so a captured
  * `Content-Length` cannot survive as a duplicate.
  *
  * `keyHeader` and `keyFormat` carry the API's dialect: OpenAI-compatible servers take the key
- * as `Authorization: Bearer`, Anthropic takes it as a bare `x-api-key`. Either way the
- * captured copy of both names is dropped, since a captured credential may be the expired one.
+ * as `Authorization: Bearer`, Anthropic takes it as a bare `x-api-key`.
  */
 export function summaryHeaders(
 	captured: Record<string, string | null>,
@@ -545,8 +559,8 @@ export function summaryHeaders(
 	for (const [source, fresh] of [[captured, false], [auth.headers ?? {}, true]] as const) {
 		for (const [k, v] of Object.entries(source)) {
 			const name = k.toLowerCase();
-			// Possibly expired: only the freshly resolved credential counts.
-			if (!fresh && (name === "authorization" || name === keyHeader)) continue;
+			// Possibly expired, and never needed: only the freshly resolved credentials count.
+			if (!fresh && CAPTURED_CREDENTIALS.has(name)) continue;
 			if (v === null || v === undefined) delete headers[name];
 			else headers[name] = String(v);
 		}
@@ -728,10 +742,10 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 		return fallBack(ctx, 'reasoning "off" is not implemented for anthropic-messages');
 	}
 	const sessionId = sessionOf(ctx);
-	if (state.sessionId && sessionId && state.sessionId !== sessionId) return fallBack(ctx, "the captured request is another session's");
+	if (state.sessionId !== sessionId) return fallBack(ctx, "the captured request is another session's");
 	const compat = (api === "anthropic-messages" ? ANTHROPIC_UNSUPPORTED_COMPAT : UNSUPPORTED_COMPAT).filter((flag) => compatFlag(model, flag));
 	if (compat.length > 0) return fallBack(ctx, `compat ${compat.join(", ")} is not reproduced`);
-	if (payload.model !== model.id || (state.provider && state.provider !== model.provider)) {
+	if (payload.model !== model.id || state.provider !== model.provider) {
 		return fallBack(ctx, `model changed (${state.provider ?? "?"}/${payload.model} → ${model.provider}/${model.id})`);
 	}
 	const prep = event.preparation;
@@ -933,7 +947,9 @@ export default function piHotCompact(pi: any): void {
 		// payload hook. A re-send is not a new turn: taking it would drop the messages that ended
 		// since the real request, and a summary would leave out the last reply. A real turn
 		// always adds messages, and a compaction or a tree move has already dropped the capture.
-		if (isResend(state.payload, payload)) return undefined;
+		// Serialized once and kept, so each request is serialized once rather than twice.
+		const messagesJson = JSON.stringify(payload.messages);
+		if (state.payload && state.payload.messages.length === payload.messages.length && state.payloadJson === messagesJson) return undefined;
 		if (state.payload) {
 			try {
 				checkEncoding(ctx, state.payload, payload);
@@ -942,6 +958,7 @@ export default function piHotCompact(pi: any): void {
 			}
 		}
 		state.payload = payload;
+		state.payloadJson = messagesJson;
 		state.provider = ctx?.model?.provider;
 		state.api = ctx?.model?.api;
 		state.sessionId = sessionOf(ctx);
@@ -953,7 +970,7 @@ export default function piHotCompact(pi: any): void {
 	pi.on("message_end", (event: any, ctx: any) => {
 		if (!event?.message) return;
 		const id = sessionOf(ctx);
-		if (state.sessionId && id && id !== state.sessionId) return; // another session's turn
+		if (state.sessionId !== id) return; // another session's turn, or the current one cannot be named
 		state.since.push(event.message);
 	});
 
@@ -969,10 +986,10 @@ export default function piHotCompact(pi: any): void {
 		const label = isFallback
 			? theme.fg("customMessageLabel", "\x1b[1m[hot-compact fell back]\x1b[22m")
 			: theme.fg("customMessageLabel", "\x1b[1m[hot-compact]\x1b[22m");
-		box.addChild(new Text(`${label} ${theme.fg(isFallback ? "warning" : "customMessageText", d.line ?? d.reason ?? "")}`, 0, 0));
+		box.addChild(new Text(`${label} ${theme.fg(isFallback ? "warning" : "customMessageText", terminalSafe(d.line ?? d.reason ?? ""))}`, 0, 0));
 		if (opts?.expanded) {
-			for (const row of d.rows ?? []) {
-				box.addChild(new Text(theme.fg("dim", `  ${row}`), 0, 0));
+			for (const row of Array.isArray(d.rows) ? d.rows : []) {
+				box.addChild(new Text(theme.fg("dim", `  ${terminalSafe(row)}`), 0, 0));
 			}
 		}
 		return box;

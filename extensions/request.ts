@@ -6,6 +6,11 @@
 
 export type ReasoningMode = "off" | "inherit";
 
+/** A summary stream is capped: a server that keeps sending must not grow memory without bound. */
+export const MAX_STREAM_BYTES = 8 * 1024 * 1024;
+/** At most this much of an error response is read for the fallback reason. */
+const MAX_ERROR_BODY = 4096;
+
 /**
  * The payload pi sent last, plus `appended` and the instruction as a new user
  * message. Everything before the appended messages is left byte-identical so the
@@ -95,6 +100,26 @@ export async function streamSse(
 	return Date.now() - started;
 }
 
+/** The start of an error response's body: an error page can be arbitrarily large. */
+async function errorBody(res: Response): Promise<string> {
+	if (!res.body) return "";
+	const reader = res.body.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	let bytes = 0;
+	try {
+		while (bytes < MAX_ERROR_BODY) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			bytes += value.length;
+			text += decoder.decode(value, { stream: true });
+		}
+	} finally {
+		await reader.cancel().catch(() => undefined);
+	}
+	return text.slice(0, MAX_ERROR_BODY);
+}
+
 async function readSse(
 	url: string,
 	headers: Record<string, string>,
@@ -104,10 +129,11 @@ async function readSse(
 	touch: () => void,
 	onData: (data: string) => boolean,
 ): Promise<void> {
-	const res = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+	// A redirect would re-send the conversation (and its headers) to another origin.
+	const res = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
 	touch();
 	if (!res.ok || !res.body) {
-		const text = await res.text().catch(() => "");
+		const text = await errorBody(res).catch(() => "");
 		throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
 	}
 	const reader = res.body.getReader();
@@ -119,11 +145,14 @@ async function readSse(
 		return data.length > 0 && onData(data);
 	};
 	let done = false;
+	let total = 0;
 	try {
 		while (!done) {
 			const { value, done: eof } = await reader.read();
 			if (eof) break;
 			touch();
+			total += value.length;
+			if (total > MAX_STREAM_BYTES) throw new Error(`the summary stream passed ${MAX_STREAM_BYTES / (1024 * 1024)} MiB`);
 			buffer += decoder.decode(value, { stream: true });
 			let newline: number;
 			while (!done && (newline = buffer.indexOf("\n")) >= 0) {
@@ -132,7 +161,11 @@ async function readSse(
 				done = handle(line);
 			}
 		}
-		if (!done && buffer.length > 0) handle(buffer.trim());
+		if (!done) {
+			// Flush a code point split across the last chunk (an incomplete one becomes U+FFFD).
+			buffer += decoder.decode();
+			if (buffer.length > 0) handle(buffer.trim());
+		}
 	} finally {
 		await reader.cancel().catch(() => undefined);
 	}

@@ -72,10 +72,13 @@ and invites the same mistakes. `drop_retried_failures: false` turns this off.
 - The headers pi sent with the captured request (`before_provider_headers`) are reused, so routing
   headers such as session affinity send the summary to the same server slot. Headers of other
   requests (pi's own summaries, another extension's) are not, and the model's credentials are
-  resolved afresh and win over captured ones. With several llama.cpp slots and no affinity, the
-  request can land on a slot without the cache. On `anthropic-messages` the fresh key goes out as a
-  bare `x-api-key` rather than a bearer token, and the captured `anthropic-version` is kept: the
-  cached prefix was written under it. An `anthropic-beta` set in the provider's own headers is
+  resolved afresh and win over captured ones: captured credential headers (`authorization`,
+  `proxy-authorization`, `cookie`, `x-api-key`, `api-key`, `x-goog-api-key`) are never replayed.
+  With several llama.cpp slots and no affinity, the request can land on a slot without the cache.
+  The summary request does not follow redirects: a 3xx is a failed summary, so the conversation
+  and its headers cannot be re-sent to another origin. On `anthropic-messages` the fresh key goes
+  out as a bare `x-api-key` rather than a bearer token, and the captured `anthropic-version` is
+  kept: the cached prefix was written under it. An `anthropic-beta` set in the provider's own headers is
   replayed too; pi-ai's own betas arrive in the captured payload as `betas`, and the replay sends
   them as the `anthropic-beta` header rather than as a body field.
 - Pi carries file lists over only from its own summaries, so the extension merges the previous

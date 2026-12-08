@@ -2,3 +2,11 @@ node_modules/
 __pycache__/
 /.claude/
 /opencode.json
+
+# Credentials never belong in the tree.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+auth.json

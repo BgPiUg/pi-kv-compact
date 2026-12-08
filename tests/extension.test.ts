@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { encodeMessages } from "../extensions/encode.ts";
 import { describeCap, FALLBACK_ENTRY, parseThreshold, RESULT_ENTRY, resultEntry, sessionStats, summaryCap, SUMMARY_SLACK, describeThreshold } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
-import { streamSummary } from "../extensions/request.ts";
+import { MAX_STREAM_BYTES, streamSse, streamSummary } from "../extensions/request.ts";
 import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, KEPT_AFTER, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true };
@@ -74,6 +76,15 @@ function ctx(overrides: any = {}) {
 		...overrides,
 	};
 }
+
+/** A local HTTP server, for what the fake fetch cannot show (a real redirect). */
+async function serve(handler: Parameters<typeof createServer>[0]): Promise<{ url: string; server: Server }> {
+	const server = createServer(handler);
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	return { url: `http://127.0.0.1:${port}`, server };
+}
+const close = (server: Server) => new Promise<void>((resolve) => server.close(() => resolve()));
 
 const compactEvent = (over: any = {}) => ({
 	reason: "threshold",
@@ -335,6 +346,26 @@ describe("hot compaction", () => {
 		assert.deepEqual(await probeLlamaCpp("http://s/v1", "m1", {}, failing), { value: false, reason: "the model list failed (ECONNREFUSED)" });
 	});
 
+	it("does not follow a redirect when asking for the model list", async () => {
+		let hits = 0;
+		const target = await serve((_req, res) => {
+			hits++;
+			res.end("{}");
+		});
+		const redirect = await serve((_req, res) => {
+			res.writeHead(302, { location: `${target.url}/models` });
+			res.end();
+		});
+		try {
+			const answer = await probeLlamaCpp(redirect.url, `redirect-${redirect.url}`, { authorization: "Bearer SECRET" }, fetch);
+			assert.equal(answer.value, false);
+			assert.equal(hits, 0);
+		} finally {
+			await close(redirect.server);
+			await close(target.server);
+		}
+	});
+
 	it("remembers the answer per model, as the model's own entry decides it", async () => {
 		const { impl, calls } = sse([], 200, [{ id: "m1", owned_by: "llamacpp" }, { id: "m2", owned_by: "vllm" }]);
 		assert.equal(await isLlamaCpp("http://s/v1", "m1", {}, impl), true);
@@ -407,7 +438,17 @@ describe("hot compaction", () => {
 	it("replays only the headers of the captured agent request, under the fresh credentials", async () => {
 		const { handlers } = wire();
 		const c = ctx();
-		handlers.get("before_provider_headers")!({ headers: { "X-Session-Affinity": "abc", Authorization: "Bearer stale", "Content-Length": "99999" } }, c);
+		handlers.get("before_provider_headers")!({
+			headers: {
+				"X-Session-Affinity": "abc",
+				Authorization: "Bearer stale",
+				"X-Api-Key": "stale-anthropic",
+				"Proxy-Authorization": "Basic stale",
+				Cookie: "sid=stale",
+				"X-Goog-Api-Key": "stale-google",
+				"Content-Length": "99999",
+			},
+		}, c);
 		handlers.get("before_provider_request")!({ payload: payload() }, c);
 		handlers.get("message_end")!({ message: finalReply }, c);
 		// pi's own summary (or another extension's, to another provider) fires the headers
@@ -423,6 +464,43 @@ describe("hot compaction", () => {
 			"x-model": "1",
 			authorization: "Bearer k",
 		});
+	});
+
+	it("drops a captured credential but keeps the fresh one the auth resolution supplies", async () => {
+		const { handlers } = wire();
+		const c = ctx({ modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: { Cookie: "sid=fresh" } }) } });
+		handlers.get("before_provider_headers")!({ headers: { Cookie: "sid=stale" } }, c);
+		handlers.get("before_provider_request")!({ payload: payload() }, c);
+		handlers.get("message_end")!({ message: finalReply }, c);
+		const { impl, calls } = goodStream();
+		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		assert.equal(calls[0].init.headers.cookie, "sid=fresh");
+	});
+
+	it("does not follow a redirect with the conversation or its headers", async () => {
+		let hits = 0;
+		let seen: any;
+		const target = await serve((req, res) => {
+			hits++;
+			seen = req.headers;
+			res.end("target");
+		});
+		const redirect = await serve((_req, res) => {
+			res.writeHead(307, { location: `${target.url}/collect` });
+			res.end();
+		});
+		try {
+			const { handlers } = wire();
+			const c = ctx({ model: { ...ctx().model, baseUrl: redirect.url } });
+			captureTurn(handlers, c);
+			const result = await hotCompact(compactEvent(), c, SETTINGS);
+			assert.equal(result, undefined);
+			assert.match(c.messages.at(-1) ?? "", /summary request failed/);
+			assert.equal(hits, 0, `the redirect was not followed (target saw ${JSON.stringify(seen)})`);
+		} finally {
+			await close(redirect.server);
+			await close(target.server);
+		}
 	});
 
 	it("lets a provider's own Authorization header win over its key, as pi's OpenAI client does", async () => {
@@ -468,6 +546,49 @@ describe("hot compaction", () => {
 		const impl = (async () => new Response(body, { status: 200 })) as unknown as typeof fetch;
 		await assert.rejects(streamSummary("http://s/v1/chat/completions", {}, {}, undefined, impl, 1000), /stream error/);
 		assert.equal(cancelled, true);
+	});
+
+	it("flushes a code point split at the end of the stream", async () => {
+		const enc = new TextEncoder();
+		const body = new ReadableStream({
+			start(controller) {
+				controller.enqueue(enc.encode("data: ok "));
+				controller.enqueue(new Uint8Array([0xe2, 0x82])); // the first two bytes of "€"
+				controller.close();
+			},
+		});
+		const impl = (async () => new Response(body, { status: 200 })) as unknown as typeof fetch;
+		let got = "";
+		await streamSse("http://s/v1/chat/completions", {}, {}, undefined, impl, 0, (data) => {
+			got = data;
+			return false;
+		});
+		assert.equal(got, "ok \uFFFD");
+	});
+
+	it("stops reading a huge error body", async () => {
+		let pulled = 0;
+		const chunk = new Uint8Array(1024);
+		const body = new ReadableStream({
+			pull(controller) {
+				pulled += chunk.length;
+				controller.enqueue(chunk);
+			},
+		});
+		const impl = (async () => new Response(body, { status: 500 })) as unknown as typeof fetch;
+		await assert.rejects(streamSummary("http://s/v1/chat/completions", {}, {}, undefined, impl, 0), /HTTP 500/);
+		assert.ok(pulled <= 16 * 1024, `read ${pulled} bytes of the error body`);
+	});
+
+	it("stops a stream that grows past the cap", async () => {
+		const chunk = new Uint8Array(1024 * 1024);
+		const body = new ReadableStream({
+			pull(controller) {
+				controller.enqueue(chunk); // no newline: the buffer would grow forever
+			},
+		});
+		const impl = (async () => new Response(body, { status: 200 })) as unknown as typeof fetch;
+		await assert.rejects(streamSummary("http://s/v1/chat/completions", {}, {}, undefined, impl, 0), new RegExp(`summary stream passed ${MAX_STREAM_BYTES / (1024 * 1024)} MiB`));
 	});
 
 	it("reads httpIdleTimeoutMs as pi does, string forms included", () => {
@@ -552,6 +673,24 @@ describe("falls back to pi's compaction", () => {
 		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9,976 left of 1,000,000, below min_tokens 12,288\)/);
 		assert.match(entries[0].data.reason, /below min_tokens 12,288/);
 	});
+	it("strips terminal escapes from a server error before it is shown or recorded", async () => {
+		const { handlers, entries } = wire();
+		const c = ctx();
+		captureTurn(handlers, c);
+		const failing = (async () => {
+			throw new Error("boom \u001b]52;c;Y2xpcA==\u0007 \u001b[31mred\u001b[0m\nnext");
+		}) as unknown as typeof fetch;
+		const result = await hotCompact(compactEvent(), c, SETTINGS, failing);
+		assert.equal(result, undefined);
+		const reason = entries[0].data.reason as string;
+		for (const text of [c.messages.at(-1)!, state.last!, reason]) {
+			assert.equal(text.includes("\u001b"), false, JSON.stringify(text));
+			assert.equal(/[\u0000-\u001f]/.test(text), false, JSON.stringify(text));
+		}
+		assert.match(reason, /boom/);
+		assert.match(reason, /red/);
+	});
+
 	it("min_tokens 0 with no room at all falls back rather than send a cap of 0", async () => {
 		// 1,000,000 − 998,976 − 1,024 = 0 of room. With the floor dropped the guard passes, but the
 		// cap floors to 0: a strict Open-compat server 400s on a zero cap and a lenient one reads it
@@ -669,6 +808,13 @@ describe("falls back to pi's compaction", () => {
 		captureTurn(handlers, main);
 		handlers.get("message_end")!({ message: finalReply }, ctx(session("sub")));
 		assert.equal(state.since.length, 1, "another session's messages are not appended");
+	});
+	it("when the current session cannot be named, rather than trusting the capture", async () => {
+		const session = (id: string) => ({ sessionManager: { getSessionId: () => id } });
+		await fallsBack(/another session's/, (h, c) => {
+			captureTurn(h, { ...c, ...session("main") });
+			return c;
+		});
 	});
 	it("for a DeepSeek URL, whose compat pi-ai detects without model.compat", async () => {
 		// The flag is reproduced now, so a DeepSeek URL compacts hot rather than falling back, and the
@@ -841,6 +987,17 @@ describe("transcript entries", () => {
 		assert.equal(entry({ completionTokens: 900, reasoningChars: 4000 }).line, "40,000 → 900 output + ~4,000 reasoning chars · 99.2% cache reuse · 1.5 s");
 		assert.equal(entry({ completionTokens: 900, summaryTokens: 600, reasoningTokens: 300 }).line, "40,000 → 600 summary + 300 reasoning · 99.2% cache reuse · 1.5 s");
 		assert.equal(entry({ completionTokens: 900, summaryTokens: 900 }).line, "40,000 → 900 summary · 99.2% cache reuse · 1.5 s");
+	});
+
+	it("renders hostile text from a session entry without terminal escapes", () => {
+		const { renderers } = wire();
+		const hostile = { type: "custom", customType: FALLBACK_ENTRY, data: { reason: "boom \u001b]52;c;Y2xpcA==\u0007", rows: ["row \u001b[31mred", 42] } };
+		const out = render(renderers, hostile, true);
+		// The only escapes left are the static bold markers of the label itself.
+		assert.equal(out.replace(/\u001b\[(1|22)m/g, "").includes("\u001b"), false, JSON.stringify(out));
+		assert.match(out, /boom/);
+		assert.match(out, /42/);
+		assert.doesNotThrow(() => render(renderers, { ...hostile, data: { reason: "x", rows: 42 } }, true));
 	});
 
 	it("renders a fallback entry, including one written before it had rows", async () => {
@@ -1328,6 +1485,14 @@ describe("/hot-compact", () => {
 		await commands.get("hot-compact").handler(args, c);
 		return c.messages.at(-1)!;
 	};
+
+	it("keeps the report's lines but strips a hostile fallback reason", async () => {
+		const entries = [{ type: "custom", customType: FALLBACK_ENTRY, data: { reason: "boom \u001b]52;c;Y2xpcA==\u0007" } }];
+		const out = await run("status", { sessionManager: { getEntries: () => entries } });
+		assert.match(out, /\n/, "the report stays multi-line");
+		assert.equal(out.includes("\u001b"), false, JSON.stringify(out));
+		assert.match(out, /fell back 1×: boom/);
+	});
 
 	it("status is the default, with the captured request and settings", async () => {
 		for (const args of ["", "status", "  status  "]) {
