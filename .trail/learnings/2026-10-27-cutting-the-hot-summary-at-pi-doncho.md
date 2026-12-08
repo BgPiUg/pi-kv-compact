@@ -15,7 +15,7 @@ touches:
 ---
 
 ## Decided
-- openai-completions: the replayed request is cut before the first kept message (`cutPoint` in extensions/index.ts). Layout of the captured request: [system/developer][previous summary, one user message, when prep.previousSummary][messagesToSummarize + turnPrefixMessages][kept]. The span is encoded with encodeMessages(convertToLlm(span)) and must JSON-equal the captured slice; otherwise the whole conversation is summarized (details.hotCompact.whole says why). Not a fallback to pi.
+- openai-completions: the replayed request is cut before the first kept message (`cutPoint` in extensions/index.ts). Layout of the captured request: [system/developer][previous summary, one user message, when prep.previousSummary][messagesToSummarize + turnPrefixMessages][kept]. The span is encoded with encodeMessages(convertToLlm(span)) and must JSON-equal the captured slice; otherwise the whole conversation is summarized (details.kvCompact.whole says why). Not a fallback to pi.
 - anthropic-messages always summarizes the whole conversation: its cache is read at breakpoints, and pi's breakpoint is on the last message, which a cut drops. `summarize_kept: true` forces the whole conversation anywhere.
 
 ## Tried and ruled out

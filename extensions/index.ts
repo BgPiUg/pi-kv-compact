@@ -516,7 +516,7 @@ export async function probeLlamaCpp(
 			// again on the next compaction instead of remembering it for the session.
 			return response.status === 404 ? answer(result.value, result.reason) : result;
 		}
-		const list = (await response.json())?.data;
+		const list = ((await response.json()) as any)?.data;
 		if (!Array.isArray(list)) return answer(false, "the model list has no data array");
 		const entry = list.find((m: any) => m?.id === modelId);
 		if (entry) return answer(entry.owned_by === "llamacpp", `the model is owned_by ${JSON.stringify(entry.owned_by)}`);

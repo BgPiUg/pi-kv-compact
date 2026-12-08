@@ -19,9 +19,13 @@ failures and what keeps the replay exact.
 
 | `model.api` | | |
 |---|---|---|
-| `openai-completions` | yes | Halogen, llama.cpp, the opencode Go proxy (DeepSeek), OpenRouter, Kimi — anything speaking the Chat Completions wire shape |
-| `anthropic-messages` | yes | Anthropic and the proxies that mirror it (opencode `claude-*`); see [Anthropic](docs/configuration.md#anthropic) |
+| `openai-completions` | yes | Halogen, llama.cpp, the opencode Go proxy (DeepSeek) |
+| `anthropic-messages` | yes | Anthropic-compatible proxies (opencode `claude-*`); see [Anthropic](docs/configuration.md#anthropic) |
 | anything else | no | falls back to pi's compaction, naming the API |
+
+Other Chat Completions providers (OpenAI, OpenRouter, Kimi) are expected to work by shape
+but have no live check yet; direct Anthropic is in the same position. [TODO](TODO.md)
+lists them.
 
 ## Install
 
@@ -33,9 +37,13 @@ pi -e npm:pi-kv-compact         # or just this run
 From a checkout, `pi install ./`. The npm package, the project, the `/kv-compact` command and
 the `pi-kv-compact` settings block all share the name.
 
+Needs Node >= 22.19 (pi's own requirement) and pi 1.7.0–1.x. The suite is run on pi
+1.7.0/1.8.0 with Node 22.23/24.22; see [Development](docs/development.md).
+
 0.9.0 renamed the public names: the settings block is `pi-kv-compact` (was `pi-hot-compact`),
 the command is `/kv-compact` (was `/hot-compact`), and the session entry types are
-`kv-compact-*`. Move your settings block to keep the configuration.
+`kv-compact-*` with `details.kvCompact`. Move your settings block; entries written under
+the old names are no longer counted by `/kv-compact status`.
 
 Then set the trigger with pi's own per-model override (or `/kv-compact threshold 75%`).
 `reserveTokens` is what pi keeps free, so 25% of a 524,288 window compacts at 75%, leaving room to
@@ -115,4 +123,5 @@ too little room for the summary, and failed or truncated summary requests. The c
 - [Commands](docs/commands.md): what `/kv-compact status`, `threshold` and the transcript lines show.
 - [Fallbacks](docs/fallbacks.md): every reason the hot path stands down.
 - [Measurements](docs/measurements.md): reused prompt tokens, summary sizes and timings.
-- [Development](docs/development.md): tests, the mock server, and checking the Anthropic path by hand.
+- [Development](docs/development.md): tests, the compatibility matrix, the mock server, and checking the Anthropic path by hand.
+- [Security](docs/security.md): what leaves the machine, what is stored, and the trust boundaries.

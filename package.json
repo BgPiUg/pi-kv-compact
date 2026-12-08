@@ -18,8 +18,10 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run typecheck && npm test",
     "pack": "npm pack --dry-run",
-    "prepublishOnly": "npm test"
+    "prepublishOnly": "npm run verify"
   },
   "repository": {
     "type": "git",
@@ -38,11 +40,13 @@
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": ">=1.7.0 <2.0.0",
+    "@earendil-works/pi-tui": ">=1.7.0 <2.0.0"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0"
+    "@earendil-works/pi-tui": "1.8.0",
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
   }
 }

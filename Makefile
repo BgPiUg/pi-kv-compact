@@ -25,7 +25,9 @@ help:
 	@echo "    link:               point node_modules at the installed pi instead (optional: PI_VER=X.Y.Z)"
 	@echo
 	@echo "    test:               run the tests (node --test; the mock tests need python3 with aiohttp, msgspec)"
-	@echo "    check:              test + trail check (the branch against the team's learnings)"
+	@echo "    typecheck:          tsc --noEmit over the extension sources"
+	@echo "    check:              typecheck + test + trail check (the branch against the team's learnings)"
+	@echo "    verify-matrix:      test in Fedora 45 containers: pi 1.7.0/1.8.0 on Node 22/24 (podman)"
 	@echo
 	@echo "    compact-check:      forced /compact on a real model through pi (required: MODEL=provider/id,"
 	@echo "                        optional: ARGS=...), PAID unless ARGS has --mock or --local"
@@ -67,9 +69,19 @@ test:
 	node --test tests/*.test.ts
 
 
+.PHONY: typecheck
+typecheck:
+	npx tsc --noEmit
+
+
 .PHONY: check
-check: test
+check: typecheck test
 	trail check
+
+
+.PHONY: verify-matrix
+verify-matrix:
+	tools/verify-matrix.sh
 
 
 .PHONY: compact-check

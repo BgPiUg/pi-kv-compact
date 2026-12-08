@@ -2,9 +2,18 @@
 
 ```sh
 npm install --ignore-scripts   # pi 1.8.0 as a dev dependency, for convertToLlm and the reference encoder
-npm test                       # node --test, Node 24 (TypeScript type stripping)
+npm run verify                 # tsc --noEmit + node --test (Node >= 22.19, TypeScript type stripping)
 make help                      # the other targets: link to the installed pi, compact-check, pack, publish, clean
 ```
+
+Node >= 22.19 is pi's own requirement. `make verify-matrix` runs the suite in Fedora 45
+containers against the installed pi releases on Node 22 and 24 (podman required;
+`PI_VERSIONS` and `NODE_PKGS` override the matrix). Last run 2026-12-08:
+
+| pi | Node 22.23 | Node 24.22 |
+|---|---|---|
+| 1.7.0 | 268 pass | 268 pass |
+| 1.8.0 | 268 pass | 268 pass |
 
 The mock server is the `tests/mock_llm` submodule: `git submodule update --init` if
 `tests/mock.ts` says it is missing. Start it with `startMock(args)` and stop it in the test's
