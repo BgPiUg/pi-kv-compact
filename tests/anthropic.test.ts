@@ -15,7 +15,7 @@ import {
 	toAnthropicUsage,
 } from "../extensions/anthropic.ts";
 import { Unencodable } from "../extensions/encode.ts";
-import piHotCompact, { anthropicSummaryHeaders, hotCompact, resetState, splitOutput, state, summaryHeaders } from "../extensions/index.ts";
+import piKvCompact, { anthropicSummaryHeaders, kvCompact, resetState, splitOutput, state, summaryHeaders } from "../extensions/index.ts";
 import { type Mock, startMock } from "./mock.ts";
 
 const ts = 1_792_000_000_000;
@@ -637,7 +637,7 @@ function wire() {
 	const handlers = new Map<string, Function>();
 	const commands = new Map<string, any>();
 	const entries: any[] = [];
-	piHotCompact({
+	piKvCompact({
 		on: (name: string, fn: Function) => handlers.set(name, fn),
 		registerCommand: (name: string, spec: any) => commands.set(name, spec),
 		appendEntry: (customType: string, data: any) => entries.push({ customType, data }),
@@ -712,7 +712,7 @@ async function run(opts: { events?: any[]; status?: number; settings?: any; ctx?
 	handlers.get("before_provider_request")!({ payload: capturedPayload() }, c);
 	for (const message of opts.since ?? [asst([{ type: "text", text: "a.txt has 2 lines." }])]) handlers.get("message_end")!({ message }, c);
 	const { impl, calls } = anthropicSse(opts.events, opts.status);
-	const result = await hotCompact(compactEvent(), c, { ...SETTINGS, ...(opts.settings ?? {}) }, impl);
+	const result = await kvCompact(compactEvent(), c, { ...SETTINGS, ...(opts.settings ?? {}) }, impl);
 	return { result, calls, ctx: c, handlers };
 }
 
@@ -725,8 +725,8 @@ describe("the hot path on anthropic-messages", () => {
 		handlers.get("before_provider_request")!({ payload: capturedPayload() }, c);
 		handlers.get("message_end")!({ message: asst([{ type: "text", text: "a.txt has 2 lines." }]) }, c);
 		const { impl, calls } = anthropicSse();
-		const result = await hotCompact(compactEvent({ preparation: { messagesToSummarize: [user("Count lines in a.txt")] } }), c, SETTINGS, impl);
-		const hc = result.compaction.details.hotCompact;
+		const result = await kvCompact(compactEvent({ preparation: { messagesToSummarize: [user("Count lines in a.txt")] } }), c, SETTINGS, impl);
+		const hc = result.compaction.details.kvCompact;
 		assert.equal(hc.cutAt, undefined);
 		assert.match(hc.whole, /anthropic-messages/);
 		// The reply since the capture, then the instruction as its own user turn.
@@ -762,7 +762,7 @@ describe("the hot path on anthropic-messages", () => {
 
 	it("reports reuse from cache_read_input_tokens and the creation alongside it", async () => {
 		const { result } = await run();
-		const details = (result as any).compaction.details.hotCompact;
+		const details = (result as any).compaction.details.kvCompact;
 		assert.equal(details.cachedTokens, 3_000);
 		assert.equal(details.cacheCreationTokens, 120);
 		assert.equal(details.promptTokens, 40 + 3_000 + 120);
@@ -860,12 +860,12 @@ describe("the hot path on anthropic-messages", () => {
 		assert.ok(compaction.summary.startsWith("## Goal\nCount lines."), compaction.summary);
 	});
 
-	it("names the API on the status line, so /hot-compact shows which path is live", async () => {
+	it("names the API on the status line, so /kv-compact shows which path is live", async () => {
 		const { commands } = wire();
 		await run();
 		let out = "";
 		const c = anthropicCtx({ hasUI: true, ui: { notify: (m: string) => (out += m) } });
-		await commands.get("hot-compact")!.handler("status", c);
+		await commands.get("kv-compact")!.handler("status", c);
 		assert.match(out, /captured request: claude-haiku-5-5 on anthropic-messages/);
 		assert.match(out, /profile \*claude-\*:/);
 	});
@@ -978,7 +978,7 @@ describe("against mock_llm --engine anthropic", () => {
 		handlers.get("before_provider_request")!({ payload }, c);
 		handlers.get("message_end")!({ message: asst([{ type: "text", text: reply }]) }, c);
 
-		const result = await hotCompact(compactEvent(), c, SETTINGS);
+		const result = await kvCompact(compactEvent(), c, SETTINGS);
 		assert.ok(result, state.last);
 		const summaryRequest = (await mock.requests()).at(-1);
 		assert.equal(summaryRequest.path, "/v1/messages");
@@ -997,7 +997,7 @@ describe("against mock_llm --engine anthropic", () => {
 		const c = anthropicCtx({ model: { ...anthropicCtx().model, baseUrl: mock.url } });
 		handlers.get("before_provider_request")!({ payload }, c);
 		handlers.get("message_end")!({ message: user("what now?") }, c);
-		const result = await hotCompact(compactEvent(), c, SETTINGS);
+		const result = await kvCompact(compactEvent(), c, SETTINGS);
 		assert.ok(result, state.last);
 		const sent = (await mock.requests()).at(-1);
 		assert.equal(sent.body.betas, undefined, "betas is an SDK parameter, not a body field");
@@ -1013,7 +1013,7 @@ describe("against mock_llm --engine anthropic", () => {
 		const c = anthropicCtx({ model: { ...anthropicCtx().model, baseUrl: mock.url } });
 		handlers.get("before_provider_request")!({ payload }, c);
 		handlers.get("message_end")!({ message: asst([{ type: "text", text: reply }]) }, c);
-		await hotCompact(compactEvent(), c, SETTINGS);
+		await kvCompact(compactEvent(), c, SETTINGS);
 
 		const sent = (await mock.requests()).at(-1).body;
 		// Everything pi sent is still there, byte for byte, with the new turns after it.
@@ -1035,7 +1035,7 @@ describe("against mock_llm --engine anthropic", () => {
 		const c = anthropicCtx({ model: { ...anthropicCtx().model, baseUrl: mock.url } });
 		handlers.get("before_provider_request")!({ payload }, c);
 		handlers.get("message_end")!({ message: user("what now? [mock:tool-call]") }, c);
-		const result = await hotCompact(compactEvent(), c, SETTINGS);
+		const result = await kvCompact(compactEvent(), c, SETTINGS);
 		assert.equal(result, undefined);
 		assert.match(state.last!, /the summary called a tool/);
 	});
@@ -1047,7 +1047,7 @@ describe("against mock_llm --engine anthropic", () => {
 		const c = anthropicCtx({ model: { ...anthropicCtx().model, baseUrl: mock.url } });
 		handlers.get("before_provider_request")!({ payload }, c);
 		handlers.get("message_end")!({ message: user("what now? [mock:length]") }, c);
-		const result = await hotCompact(compactEvent(), c, { ...SETTINGS, maxTokens: 8192 });
+		const result = await kvCompact(compactEvent(), c, { ...SETTINGS, maxTokens: 8192 });
 		assert.equal(result, undefined);
 		assert.match(state.last!, /max_tokens cap|stopped with stop_reason/);
 	});

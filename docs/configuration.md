@@ -1,7 +1,7 @@
 # Configuration
 
 The settings and their defaults are in the [README](../README.md#settings). They live under
-`"pi-hot-compact"` in the global `~/.pi/agent/settings.json`; a project `.pi/settings.json` is
+`"pi-kv-compact"` in the global `~/.pi/agent/settings.json`; a project `.pi/settings.json` is
 not read for this block.
 
 ## How settings resolve
@@ -14,11 +14,11 @@ separately, in this order (later wins):
 3. the settings at the top of the block;
 4. the block's `models` entry for the model: its exact key, else the first glob that matches.
 
-`/hot-compact status` shows the values for the current model and where each one comes from.
+`/kv-compact status` shows the values for the current model and where each one comes from.
 
 ```json
 {
-  "pi-hot-compact": {
+  "pi-kv-compact": {
     "models": {
       "llamacpp-n5/*": { "reasoning": "off", "max_tokens": 8192 },
       "halogen-flash-server/halogen-qwen3.8-flash-next": { "max_tokens": 24576 }
@@ -95,12 +95,12 @@ or set it to `0` to drop the floor and take whatever room the window leaves, dow
 token. A window that leaves nothing is still a fallback: a cap of 0 is not a request a server
 accepts, so the hot path stands down rather than send one.
 
-`/hot-compact status` and `/hot-compact threshold` both say what the cap will be — at the
+`/kv-compact status` and `/kv-compact threshold` both say what the cap will be — at the
 current context size, and at the trigger — and `threshold` warns when the room at the trigger is
 under the floor, with a percentage that would leave room.
 
 The two halves of that cap are recorded separately, because the summary is measured (1.2K–5.5K
-tokens in the runs so far) and the reasoning is not. A hot compaction's `details.hotCompact`
+tokens in the runs so far) and the reasoning is not. A hot compaction's `details.kvCompact`
 carries `summaryTokens` and `reasoningTokens` where the server reports
 `usage.completion_tokens_details.reasoning_tokens`, and `reasoningChars` always — the characters
 this extension counted, which is the only reasoning figure a server that reports no token count

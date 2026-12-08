@@ -1,10 +1,10 @@
 # Commands
 
 ```
-/hot-compact [status]        state, settings and this session's compaction statistics
-/hot-compact threshold       when pi compacts with the current model, and the cap the summary gets there
-/hot-compact threshold 75%   compact at 75% of the context window (saved in settings.json)
-/hot-compact help            this list
+/kv-compact [status]        state, settings and this session's compaction statistics
+/kv-compact threshold       when pi compacts with the current model, and the cap the summary gets there
+/kv-compact threshold 75%   compact at 75% of the context window (saved in settings.json)
+/kv-compact help            this list
 ```
 
 `status` shows the settings, the cap the summary gets at the current context size, the captured
@@ -12,15 +12,15 @@ request, the encoder checks, and statistics read from the session file, so they 
 `pi -p` runs of the same session too: how many compactions were hot, by pi or by another
 extension; for hot ones the average size before and after, the share of prompt tokens the server
 reused, the reasoning they took, and the time; for pi's own the prompt sizes; and why the hot
-path fell back (each fallback is recorded as a `hot-compact-fallback` session entry, which is
+path fell back (each fallback is recorded as a `kv-compact-fallback` session entry, which is
 not sent to the model).
 
 The transcript shows both kinds of entry next to pi's own `[compaction]` line, which shows only
-the size before. A `[hot-compact]` line follows a hot compaction once pi has saved it, with the
+the size before. A `[kv-compact]` line follows a hot compaction once pi has saved it, with the
 summary and reasoning tokens, the share of the prompt the server reused, and the time. A
-`[hot-compact fell back]` line gives the reason for a fallback. Expanding tool output (Ctrl+O)
+`[kv-compact fell back]` line gives the reason for a fallback. Expanding tool output (Ctrl+O)
 shows more detail: the uncached prefill, the cap, and the encoder checks. On resume, pi draws the
-compaction above the messages it kept, so the `[hot-compact]` line appears after those messages,
+compaction above the messages it kept, so the `[kv-compact]` line appears after those messages,
 not right beside `[compaction]`.
 
 `threshold` resolves pi's `reserveTokens` the way pi does (a project `.pi/settings.json` over the

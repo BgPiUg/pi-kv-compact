@@ -28,7 +28,7 @@ export async function startMock(args: string[] = []): Promise<Mock> {
 	if (!existsSync(join(MOCK_DIR, "mock_llm", "__main__.py"))) {
 		throw new Error(`mock_llm is missing in ${MOCK_DIR}: run git submodule update --init`);
 	}
-	const logDir = mkdtempSync(join(tmpdir(), "hot-compact-mock-"));
+	const logDir = mkdtempSync(join(tmpdir(), "kv-compact-mock-"));
 	const child: ChildProcess = spawn("python3", ["-m", "mock_llm", "--port", "0", "--log", join(logDir, "requests.jsonl"), ...args], {
 		cwd: MOCK_DIR,
 		stdio: ["ignore", "pipe", "pipe"],

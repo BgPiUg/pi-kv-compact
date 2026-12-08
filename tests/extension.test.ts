@@ -9,7 +9,7 @@ import { encodeMessages } from "../extensions/encode.ts";
 import { describeCap, FALLBACK_ENTRY, parseThreshold, RESULT_ENTRY, resultEntry, sessionStats, summaryCap, SUMMARY_SLACK, describeThreshold } from "../extensions/commands.ts";
 import { globMatch, PROFILES } from "../extensions/profiles.ts";
 import { MAX_STREAM_BYTES, streamSse, streamSummary } from "../extensions/request.ts";
-import piHotCompact, { hotCompact, idleTimeoutMs, isLlamaCpp, KEPT_AFTER, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
+import piKvCompact, { kvCompact, idleTimeoutMs, isLlamaCpp, KEPT_AFTER, probeLlamaCpp, readSettings, RETRIED_FAILURES, resetState, splitOutput, state, summaryInstruction } from "../extensions/index.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as "inherit" | "off", maxTokens: 16384, minTokens: 12288, dropRetriedFailures: true };
 const ts = 1_792_000_000_000;
@@ -49,7 +49,7 @@ function wire() {
 	const commands = new Map<string, any>();
 	const entries: any[] = [];
 	const renderers = new Map<string, Function>();
-	piHotCompact({
+	piKvCompact({
 		on: (name: string, fn: Function) => handlers.set(name, fn),
 		registerCommand: (name: string, spec: any) => commands.set(name, spec),
 		registerEntryRenderer: (customType: string, fn: Function) => renderers.set(customType, fn),
@@ -149,7 +149,7 @@ describe("hot compaction", () => {
 		const before = JSON.stringify(p);
 		const { impl, calls } = goodStream();
 		const prevSummary = { type: "compaction", fromHook: true, details: { readFiles: ["old.txt"], modifiedFiles: ["m.ts"] } };
-		const result = await hotCompact(compactEvent({ branchEntries: [prevSummary] }), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent({ branchEntries: [prevSummary] }), c, SETTINGS, impl);
 
 		assert.equal(calls.length, 1);
 		assert.equal(calls[0].url, "http://server/v1/chat/completions");
@@ -187,7 +187,7 @@ describe("hot compaction", () => {
 			{ input: 50, cacheRead: 1150, output: 50, totalTokens: 1250 },
 		);
 		assert.ok(Math.abs(cp.usage.cost.total - (50 * 5 + 50 * 25 + 1150 * 0.5) / 1e6) < 1e-12);
-		assert.equal(cp.details.hotCompact.cachedTokens, 1150);
+		assert.equal(cp.details.kvCompact.cachedTokens, 1150);
 		assert.match(c.messages.at(-1)!, /reused 1150 of 1200 prompt tokens \(96%\)/);
 	});
 
@@ -196,7 +196,7 @@ describe("hot compaction", () => {
 		const c = ctx();
 		captureTurn(handlers, c);
 		const { impl } = sse([{ choices: [{ delta: { content: "## Goal\nx" }, finish_reason: "end" }] }, "[DONE]"]);
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.equal(result?.compaction?.summary?.includes("## Goal"), true, c.messages.join("\n"));
 	});
 
@@ -206,7 +206,7 @@ describe("hot compaction", () => {
 		const small = { ...c, model: { ...c.model, maxTokens: 4096 } };
 		captureTurn(handlers, small);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), small, SETTINGS, impl);
+		await kvCompact(compactEvent(), small, SETTINGS, impl);
 		assert.equal(summaryBody(calls).max_completion_tokens, 4096);
 	});
 
@@ -216,7 +216,7 @@ describe("hot compaction", () => {
 		const { stream_options, ...without } = payload();
 		captureTurn(handlers, c, without);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.equal("stream_options" in summaryBody(calls), false);
 		assert.equal(summaryBody(calls).stream, true);
 	});
@@ -230,7 +230,7 @@ describe("hot compaction", () => {
 			{ choices: [], usage: { prompt_tokens: 6094, completion_tokens: 437 }, timings: { cache_n: 6093 } },
 			"[DONE]",
 		]);
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.equal(result.compaction.usage.cacheRead, 6093);
 	});
 
@@ -243,7 +243,7 @@ describe("hot compaction", () => {
 		handlers.get("message_end")!({ message: toolTurn }, c);
 		handlers.get("message_end")!({ message: result }, c);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		await kvCompact(compactEvent(), c, SETTINGS, impl);
 		const body = JSON.parse(calls[0].init.body);
 		assert.deepEqual(body.messages.slice(2, 4), encodeMessages([toolTurn, result]));
 		assert.equal(body.messages[4].role, "user");
@@ -254,7 +254,7 @@ describe("hot compaction", () => {
 		const c = ctx();
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		await kvCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
 		const body = summaryBody(calls);
 		assert.deepEqual(body.thinking, { type: "disabled" });
 		assert.equal(body.reasoning_effort, "none");
@@ -269,7 +269,7 @@ describe("hot compaction", () => {
 		delete (p as any).reasoning_effort;
 		captureTurn(handlers, c, p);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		await kvCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
 		const body = summaryBody(calls);
 		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false, preserve_thinking: true });
 		assert.equal("thinking" in body || "reasoning_effort" in body, false, "no dialect pi did not use");
@@ -282,7 +282,7 @@ describe("hot compaction", () => {
 		const p = captureTurn(handlers, c);
 		const before = JSON.stringify(p);
 		const { impl, calls } = goodStream([{ id: "m0", owned_by: "llamacpp" }, { id: "m1", owned_by: "llamacpp" }]);
-		const result = await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		const result = await kvCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
 		assert.deepEqual(
 			calls.map((x) => x.url),
 			["http://server/v1/models", "http://server/v1/chat/completions"],
@@ -291,10 +291,10 @@ describe("hot compaction", () => {
 		const body = summaryBody(calls);
 		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
 		assert.equal(body.reasoning_effort, "none");
-		assert.equal(result.compaction.details.hotCompact.llamaCpp, true);
+		assert.equal(result.compaction.details.kvCompact.llamaCpp, true);
 		assert.equal(JSON.stringify(p), before, "the captured payload is not mutated");
 
-		await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+		await kvCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
 		assert.equal(calls.filter((x) => x.url.endsWith("/models")).length, 1, "the answer is remembered per base URL");
 	});
 
@@ -305,26 +305,26 @@ describe("hot compaction", () => {
 			const c = ctx();
 			captureTurn(handlers, c);
 			const { impl, calls } = goodStream(models);
-			const result = await hotCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
+			const result = await kvCompact(compactEvent(), c, { ...SETTINGS, reasoning: "off" }, impl);
 			const body = summaryBody(calls);
 			assert.equal("chat_template_kwargs" in body, false, JSON.stringify(models));
 			assert.equal(body.reasoning_effort, "none");
-			assert.equal(result.compaction.details.hotCompact.llamaCpp, false);
-			assert.equal(result.compaction.details.hotCompact.llamaCppReason, models ? 'the model is owned_by "halogen"' : "the model list answered HTTP 404");
+			assert.equal(result.compaction.details.kvCompact.llamaCpp, false);
+			assert.equal(result.compaction.details.kvCompact.llamaCppReason, models ? 'the model is owned_by "halogen"' : "the model list answered HTTP 404");
 		}
 		resetState();
 		const { handlers } = wire();
 		const c = ctx();
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream([{ id: "m1", owned_by: "llamacpp" }]);
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.deepEqual(
 			calls.map((x) => x.url),
 			["http://server/v1/chat/completions"],
 		);
 		assert.equal("chat_template_kwargs" in summaryBody(calls), false);
-		assert.equal("llamaCpp" in result.compaction.details.hotCompact, false);
-		assert.equal("llamaCppReason" in result.compaction.details.hotCompact, false);
+		assert.equal("llamaCpp" in result.compaction.details.kvCompact, false);
+		assert.equal("llamaCppReason" in result.compaction.details.kvCompact, false);
 	});
 
 	it("recognizes llama.cpp by the model's entry, else by every entry", async () => {
@@ -423,9 +423,9 @@ describe("hot compaction", () => {
 			const c = ctx();
 			captureTurn(handlers, c);
 			const { impl, calls } = goodStream();
-			const result = await hotCompact(compactEvent(), c, { ...SETTINGS, dropRetriedFailures: drop }, impl);
+			const result = await kvCompact(compactEvent(), c, { ...SETTINGS, dropRetriedFailures: drop }, impl);
 			assert.equal(JSON.parse(calls[0].init.body).messages.at(-1).content.includes(RETRIED_FAILURES), drop);
-			assert.equal(result.compaction.details.hotCompact.dropRetriedFailures, drop);
+			assert.equal(result.compaction.details.kvCompact.dropRetriedFailures, drop);
 		}
 	});
 
@@ -438,7 +438,7 @@ describe("hot compaction", () => {
 			{ choices: [{ delta: {}, finish_reason: "stop" }] },
 			"[DONE]",
 		]);
-		const result = await hotCompact(compactEvent(), c, SETTINGS, hostile.impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, hostile.impl);
 		const summary = result.compaction.summary as string;
 		assert.equal(summary.includes("\u001b"), false, JSON.stringify(summary));
 		assert.match(summary, /## Goal\nok red/);
@@ -453,7 +453,7 @@ describe("hot compaction", () => {
 			{ choices: [{ delta: {}, finish_reason: "stop" }] },
 			"[DONE]",
 		]);
-		const result = await hotCompact(compactEvent(), c, SETTINGS, blank.impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, blank.impl);
 		assert.equal(result, undefined);
 		assert.match(c.messages.at(-1) ?? "", /the summary came back empty/);
 	});
@@ -492,7 +492,7 @@ describe("hot compaction", () => {
 		const summarizer = { model: "m9", messages: [{ role: "system", content: "You are a context summarization assistant." }, { role: "user", content: "x" }] };
 		handlers.get("before_provider_request")!({ payload: summarizer }, c);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.deepEqual(calls[0].init.headers, {
 			"content-type": "application/json",
 			"x-session-affinity": "abc",
@@ -509,7 +509,7 @@ describe("hot compaction", () => {
 		handlers.get("before_provider_request")!({ payload: payload() }, c);
 		handlers.get("message_end")!({ message: finalReply }, c);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.equal(calls[0].init.headers.cookie, "sid=fresh");
 	});
 
@@ -529,7 +529,7 @@ describe("hot compaction", () => {
 			const { handlers } = wire();
 			const c = ctx({ model: { ...ctx().model, baseUrl: redirect.url } });
 			captureTurn(handlers, c);
-			const result = await hotCompact(compactEvent(), c, SETTINGS);
+			const result = await kvCompact(compactEvent(), c, SETTINGS);
 			assert.equal(result, undefined);
 			assert.match(c.messages.at(-1) ?? "", /summary request failed/);
 			assert.equal(hits, 0, `the redirect was not followed (target saw ${JSON.stringify(seen)})`);
@@ -544,7 +544,7 @@ describe("hot compaction", () => {
 		const c = ctx({ modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: { Authorization: "Bearer oauth" } }) } });
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		await hotCompact(compactEvent(), c, SETTINGS, impl);
+		await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.equal(calls[0].init.headers.authorization, "Bearer oauth");
 	});
 
@@ -628,7 +628,7 @@ describe("hot compaction", () => {
 	});
 
 	it("reads httpIdleTimeoutMs as pi does, string forms included", () => {
-		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-idle-"));
+		const cwd = mkdtempSync(join(tmpdir(), "kv-compact-idle-"));
 		try {
 			mkdirSync(join(cwd, ".pi"));
 			const cases: [any, number][] = [[600000, 600000], [0, 0], ["disabled", 0], [" Disabled ", 0], ["600000", 600000], ["0", 0], [1500.7, 1500], [3_000_000_000, 0], ["", 300000], ["soon", 300000], [-1, 300000]];
@@ -658,10 +658,10 @@ describe("falls back to pi's compaction", () => {
 	const fallsBack = async (why: RegExp, setup: (h: Map<string, Function>, c: any) => any, event = compactEvent(), stream = goodStream()) => {
 		const { handlers, entries } = wire();
 		const c = setup(handlers, ctx()) ?? ctx();
-		const result = await hotCompact(event, c, SETTINGS, stream.impl);
+		const result = await kvCompact(event, c, SETTINGS, stream.impl);
 		assert.equal(result, undefined);
 		assert.match(c.messages.at(-1) ?? "", why);
-		// Recorded in the session for /hot-compact's statistics.
+		// Recorded in the session for /kv-compact's statistics.
 		assert.equal(entries.length, 1);
 		assert.equal(entries[0].customType, FALLBACK_ENTRY);
 		assert.match(entries[0].data.reason, why);
@@ -692,10 +692,10 @@ describe("falls back to pi's compaction", () => {
 		const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent({ preparation: { tokensBefore: 983_616 } }), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent({ preparation: { tokensBefore: 983_616 } }), c, SETTINGS, impl);
 		assert.ok(result?.compaction, c.messages.join("\n"));
 		assert.equal(summaryBody(calls).max_completion_tokens, 15_360);
-		assert.equal(result.compaction.details.hotCompact.maxTokens, 15_360);
+		assert.equal(result.compaction.details.kvCompact.maxTokens, 15_360);
 	});
 	it("falls back when the room is under min_tokens, and says so", async () => {
 		const { handlers, entries } = wire();
@@ -703,7 +703,7 @@ describe("falls back to pi's compaction", () => {
 		const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent({ preparation: { tokensBefore: 989_000 } }), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent({ preparation: { tokensBefore: 989_000 } }), c, SETTINGS, impl);
 		assert.equal(result, undefined);
 		assert.equal(calls.length, 0, "no summary request was sent");
 		assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(9,976 left of 1,000,000, below min_tokens 12,288\)/);
@@ -716,7 +716,7 @@ describe("falls back to pi's compaction", () => {
 		const failing = (async () => {
 			throw new Error("boom \u001b]52;c;Y2xpcA==\u0007 \u001b[31mred\u001b[0m\nnext");
 		}) as unknown as typeof fetch;
-		const result = await hotCompact(compactEvent(), c, SETTINGS, failing);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, failing);
 		assert.equal(result, undefined);
 		const reason = entries[0].data.reason as string;
 		for (const text of [c.messages.at(-1)!, state.last!, reason]) {
@@ -737,7 +737,7 @@ describe("falls back to pi's compaction", () => {
 			const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 			captureTurn(handlers, c);
 			const { impl, calls } = goodStream();
-			const result = await hotCompact(compactEvent({ preparation: { tokensBefore } }), c, { ...SETTINGS, minTokens: 0 }, impl);
+			const result = await kvCompact(compactEvent({ preparation: { tokensBefore } }), c, { ...SETTINGS, minTokens: 0 }, impl);
 			assert.equal(result, undefined, `room ${tokensBefore} leaves no cap`);
 			assert.equal(calls.length, 0, "no summary request was sent");
 			assert.match(c.messages.at(-1)!, /no room in the context window for the summary \(0 left of 1,000,000 leaves the summary nothing to write\)/);
@@ -749,7 +749,7 @@ describe("falls back to pi's compaction", () => {
 		const c2 = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(h2, c2);
 		const { impl: i2, calls: calls2 } = goodStream();
-		const ok = await hotCompact(compactEvent({ preparation: { tokensBefore: 998_975 } }), c2, { ...SETTINGS, minTokens: 0 }, i2);
+		const ok = await kvCompact(compactEvent({ preparation: { tokensBefore: 998_975 } }), c2, { ...SETTINGS, minTokens: 0 }, i2);
 		assert.ok(ok?.compaction, c2.messages.join("\n"));
 		assert.equal(summaryBody(calls2).max_completion_tokens, 1);
 	});
@@ -758,7 +758,7 @@ describe("falls back to pi's compaction", () => {
 		const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent({ preparation: { tokensBefore: 989_000 } }), c, { ...SETTINGS, minTokens: 8192 }, impl);
+		const result = await kvCompact(compactEvent({ preparation: { tokensBefore: 989_000 } }), c, { ...SETTINGS, minTokens: 8192 }, impl);
 		assert.ok(result?.compaction, c.messages.join("\n"));
 		assert.equal(summaryBody(calls).max_completion_tokens, 9_976);
 	});
@@ -773,7 +773,7 @@ describe("falls back to pi's compaction", () => {
 			const c = ctx({ model: { ...ctx().model, contextWindow: window, maxTokens: 4096 } });
 			captureTurn(handlers, c);
 			const { impl, calls } = goodStream();
-			const result = await hotCompact(compactEvent({ preparation: { tokensBefore } }), c, { ...SETTINGS, minTokens: 1024 }, impl);
+			const result = await kvCompact(compactEvent({ preparation: { tokensBefore } }), c, { ...SETTINGS, minTokens: 1024 }, impl);
 			assert.ok(result?.compaction, `${window}/${tokensBefore}: ${c.messages.join("\n")}`);
 			assert.equal(summaryBody(calls).max_completion_tokens, expected, `${window}/${tokensBefore}`);
 		}
@@ -798,7 +798,7 @@ describe("falls back to pi's compaction", () => {
 			return { ...c, ...over, model: { ...c.model, ...over.model } };
 		};
 		await fallsBack(/cannot encode an image/, withImage({ model: { input: ["text"] } }));
-		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-img-"));
+		const cwd = mkdtempSync(join(tmpdir(), "kv-compact-img-"));
 		try {
 			mkdirSync(join(cwd, ".pi"));
 			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ images: { blockImages: true } }));
@@ -866,7 +866,7 @@ describe("falls back to pi's compaction", () => {
 		const c = ctx({ model: { ...ctx().model, baseUrl: "https://api.DeepSeek.com/v1", reasoning: true } });
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.ok(result?.compaction, c.messages.join("\n"));
 		assert.equal(c.messages.filter((m) => /compat .* is not reproduced/.test(m)).length, 0);
 		const body = summaryBody(calls);
@@ -879,7 +879,7 @@ describe("falls back to pi's compaction", () => {
 		handlers.get("before_provider_request")!({ payload: payload() }, c);
 		handlers.get("message_end")!({ message: plainReply }, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.ok(result?.compaction, c.messages.join("\n"));
 		assert.deepEqual(summaryBody(calls).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "" }, "null falls through to the DeepSeek detection");
 	});
@@ -889,7 +889,7 @@ describe("falls back to pi's compaction", () => {
 		handlers.get("before_provider_request")!({ payload: payload() }, c);
 		handlers.get("message_end")!({ message: plainReply }, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.ok(result?.compaction, c.messages.join("\n"));
 		assert.deepEqual(summaryBody(calls).messages[2], { role: "assistant", content: "a.txt has 2 lines." }, "the model's own false beats the detected true");
 	});
@@ -903,7 +903,7 @@ describe("falls back to pi's compaction", () => {
 		h1.get("before_provider_request")!({ payload: payload() }, go);
 		h1.get("message_end")!({ message: { ...signed, provider: "opencode-go", model: go.model.id } }, go);
 		const { impl: i1, calls: c1 } = goodStream();
-		assert.ok((await hotCompact(compactEvent(), go, SETTINGS, i1))?.compaction, go.messages.join("\n"));
+		assert.ok((await kvCompact(compactEvent(), go, SETTINGS, i1))?.compaction, go.messages.join("\n"));
 		assert.deepEqual(summaryBody(c1).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning_content: "It has 2 lines." });
 		assert.deepEqual(Object.keys(summaryBody(c1).messages[2]), ["role", "content", "reasoning_content"]);
 
@@ -913,7 +913,7 @@ describe("falls back to pi's compaction", () => {
 		h2.get("before_provider_request")!({ payload: payload() }, other);
 		h2.get("message_end")!({ message: signed }, other);
 		const { impl: i2, calls: c2 } = goodStream();
-		assert.ok((await hotCompact(compactEvent(), other, SETTINGS, i2))?.compaction, other.messages.join("\n"));
+		assert.ok((await kvCompact(compactEvent(), other, SETTINGS, i2))?.compaction, other.messages.join("\n"));
 		assert.deepEqual(summaryBody(c2).messages[2], { role: "assistant", content: "a.txt has 2 lines.", reasoning: "It has 2 lines.", reasoning_content: "" });
 		assert.deepEqual(Object.keys(summaryBody(c2).messages[2]), ["role", "content", "reasoning", "reasoning_content"]);
 	});
@@ -950,7 +950,7 @@ describe("falls back to pi's compaction", () => {
 			return { ...c, modelRegistry: { getApiKeyAndHeaders: async () => Promise.reject(new Error("registry down")) } };
 		}));
 	it("when the server stops sending for pi's httpIdleTimeoutMs", async () => {
-		const cwd = mkdtempSync(join(tmpdir(), "hot-compact-idle-"));
+		const cwd = mkdtempSync(join(tmpdir(), "kv-compact-idle-"));
 		try {
 			mkdirSync(join(cwd, ".pi"));
 			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ httpIdleTimeoutMs: 50 }));
@@ -983,8 +983,8 @@ describe("falls back to pi's compaction", () => {
 		const aborting = (async (_u: string, init: any) => {
 			init.signal.throwIfAborted();
 		}) as unknown as typeof fetch;
-		assert.equal(await hotCompact(compactEvent({ signal: abort.signal }), c, SETTINGS, aborting), undefined);
-		assert.equal(await hotCompact(compactEvent(), c, { ...SETTINGS, enabled: false }, goodStream().impl), undefined);
+		assert.equal(await kvCompact(compactEvent({ signal: abort.signal }), c, SETTINGS, aborting), undefined);
+		assert.equal(await kvCompact(compactEvent(), c, { ...SETTINGS, enabled: false }, goodStream().impl), undefined);
 	});
 });
 
@@ -1001,7 +1001,7 @@ describe("transcript entries", () => {
 		const c = ctx();
 		captureTurn(handlers, c);
 		const { impl } = goodStream();
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		// A later extension's result or an abort could still replace or cancel it here.
 		assert.equal(entries.length, 0);
 
@@ -1010,7 +1010,7 @@ describe("transcript entries", () => {
 		assert.equal(entries[0].customType, RESULT_ENTRY);
 		assert.deepEqual(entries[0].data, resultEntry(result.compaction));
 		const collapsed = render(renderers, entries[0], false);
-		assert.match(collapsed, /\[hot-compact\]/);
+		assert.match(collapsed, /\[kv-compact\]/);
 		assert.match(collapsed, /cache reuse/);
 		assert.doesNotMatch(collapsed, /uncached prefill/);
 		assert.match(render(renderers, entries[0], true), /uncached prefill/);
@@ -1024,7 +1024,7 @@ describe("transcript entries", () => {
 	});
 
 	it("calls a summary whose split is unknown output, and counts reasoning seen only as chars", () => {
-		const entry = (h: any) => resultEntry({ tokensBefore: 40_000, details: { hotCompact: { promptTokens: 1000, cachedTokens: 992, ms: 1500, ...h } } });
+		const entry = (h: any) => resultEntry({ tokensBefore: 40_000, details: { kvCompact: { promptTokens: 1000, cachedTokens: 992, ms: 1500, ...h } } });
 		assert.equal(entry({ completionTokens: 900, reasoningChars: 4000 }).line, "40,000 → 900 output + ~4,000 reasoning chars · 99.2% cache reuse · 1.5 s");
 		assert.equal(entry({ completionTokens: 900, summaryTokens: 600, reasoningTokens: 300 }).line, "40,000 → 600 summary + 300 reasoning · 99.2% cache reuse · 1.5 s");
 		assert.equal(entry({ completionTokens: 900, summaryTokens: 900 }).line, "40,000 → 900 summary · 99.2% cache reuse · 1.5 s");
@@ -1044,8 +1044,8 @@ describe("transcript entries", () => {
 	it("renders a fallback entry, including one written before it had rows", async () => {
 		const { handlers, entries, renderers } = wire();
 		const c = ctx();
-		await hotCompact(compactEvent(), c, SETTINGS, goodStream().impl); // nothing captured
-		assert.match(render(renderers, entries[0], false), /\[hot-compact fell back\].*<warning>no request captured/);
+		await kvCompact(compactEvent(), c, SETTINGS, goodStream().impl); // nothing captured
+		assert.match(render(renderers, entries[0], false), /\[kv-compact fell back\].*<warning>no request captured/);
 		assert.match(render(renderers, entries[0], true), /re-sends the conversation as text/);
 		const old = { type: "custom", customType: FALLBACK_ENTRY, data: { reason: "context overflow" } };
 		assert.match(render(renderers, old, true), /<warning>context overflow/);
@@ -1073,9 +1073,9 @@ describe("the summary stops at pi's cut point", () => {
 		handlers.get("before_provider_request")!({ payload: p }, c);
 		for (const message of opts.since ?? [finalReply]) handlers.get("message_end")!({ message }, c);
 		const { impl, calls } = goodStream();
-		const out = await hotCompact(compactEvent({ preparation }), c, { ...SETTINGS, ...(opts.settings ?? {}) }, impl);
+		const out = await kvCompact(compactEvent({ preparation }), c, { ...SETTINGS, ...(opts.settings ?? {}) }, impl);
 		assert.ok(out?.compaction, c.messages.join("\n"));
-		return { body: summaryBody(calls), hc: out.compaction.details.hotCompact };
+		return { body: summaryBody(calls), hc: out.compaction.details.kvCompact };
 	};
 
 	it("sends the request only up to the first kept message, and says the rest is kept", async () => {
@@ -1088,7 +1088,7 @@ describe("the summary stops at pi's cut point", () => {
 		assert.equal(hc.cutAt, 3);
 		assert.equal(hc.capturedMessages, 4);
 		assert.equal(hc.whole, undefined);
-		assert.match(resultEntry({ tokensBefore: 1000, details: { hotCompact: hc } }).rows.join("\n"), /up to pi's cut point: the first 3 of 4 captured messages/);
+		assert.match(resultEntry({ tokensBefore: 1000, details: { kvCompact: hc } }).rows.join("\n"), /up to pi's cut point: the first 3 of 4 captured messages/);
 	});
 
 	it("starts the span after the previous summary", async () => {
@@ -1214,8 +1214,8 @@ describe("reasoning and summary counted apart", () => {
 		const c = ctx();
 		captureTurn(handlers, c);
 		const { impl } = reasoningDetailStream();
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
-		const hc = result.compaction.details.hotCompact;
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
+		const hc = result.compaction.details.kvCompact;
 		assert.equal(hc.completionTokens, 500, "the total the server counted");
 		assert.equal(hc.reasoningTokens, 200);
 		assert.equal(hc.summaryTokens, 300);
@@ -1233,8 +1233,8 @@ describe("reasoning and summary counted apart", () => {
 			{ choices: [], usage: { prompt_tokens: 1200, completion_tokens: 500 } },
 			"[DONE]",
 		]);
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
-		const hc = result.compaction.details.hotCompact;
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
+		const hc = result.compaction.details.kvCompact;
 		assert.equal(hc.reasoningTokens, undefined);
 		assert.equal(hc.summaryTokens, undefined);
 		assert.equal(hc.reasoningChars, REASONING_TEXT.length);
@@ -1243,24 +1243,24 @@ describe("reasoning and summary counted apart", () => {
 
 	it("says the summary and the reasoning apart in the session statistics", () => {
 		const entries = [
-			{ type: "compaction", fromHook: true, tokensBefore: 100_000, details: { hotCompact: { promptTokens: 100_000, cachedTokens: 99_000, completionTokens: 5000, summaryTokens: 3000, reasoningTokens: 2000, reasoningChars: 4000, ms: 30_000 } } },
-			{ type: "compaction", fromHook: true, tokensBefore: 200_000, details: { hotCompact: { promptTokens: 200_000, cachedTokens: 199_000, completionTokens: 7000, summaryTokens: 5000, reasoningTokens: 2000, reasoningChars: 3000, ms: 50_000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 100_000, details: { kvCompact: { promptTokens: 100_000, cachedTokens: 99_000, completionTokens: 5000, summaryTokens: 3000, reasoningTokens: 2000, reasoningChars: 4000, ms: 30_000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 200_000, details: { kvCompact: { promptTokens: 200_000, cachedTokens: 199_000, completionTokens: 7000, summaryTokens: 5000, reasoningTokens: 2000, reasoningChars: 3000, ms: 50_000 } } },
 		];
 		assert.match(
 			sessionStats(entries).join("\n"),
 			/hot: 150,000 tokens → 4,000-token summary \+ 2,000 reasoning tokens on average; reused 298,000 of 300,000 prompt tokens \(99\.3%\)/,
 		);
 		// An entry whose reasoning is only counted in characters is output, not a known summary.
-		const charsOnly = [{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 900, reasoningChars: 600, ms: 1000 } } }];
+		const charsOnly = [{ type: "compaction", fromHook: true, tokensBefore: 1, details: { kvCompact: { completionTokens: 900, reasoningChars: 600, ms: 1000 } } }];
 		assert.match(sessionStats(charsOnly).join("\n"), /→ 900-token output \+ 600 reasoning chars on average/);
 		// Mixed: the summary average covers the entries that have a split, and says how many do.
 		const mixed = [
-			{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 1000, summaryTokens: 400, reasoningTokens: 600, ms: 1000 } } },
-			{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 2000, reasoningChars: 1500, ms: 1000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 1, details: { kvCompact: { completionTokens: 1000, summaryTokens: 400, reasoningTokens: 600, ms: 1000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 1, details: { kvCompact: { completionTokens: 2000, reasoningChars: 1500, ms: 1000 } } },
 		];
 		assert.match(sessionStats(mixed).join("\n"), /→ 400-token summary \+ 600 reasoning tokens on average \(the split is known for 1 of 2\)/);
 		// No reasoning anywhere: the line reads as it used to.
-		assert.doesNotMatch(sessionStats([{ type: "compaction", fromHook: true, tokensBefore: 1, details: { hotCompact: { completionTokens: 900, ms: 1000 } } }]).join("\n"), /reasoning/);
+		assert.doesNotMatch(sessionStats([{ type: "compaction", fromHook: true, tokensBefore: 1, details: { kvCompact: { completionTokens: 900, ms: 1000 } } }]).join("\n"), /reasoning/);
 	});
 });
 
@@ -1290,7 +1290,7 @@ describe("encoding check against the next request", () => {
 		assert.deepEqual(state.pendingHeaders, {});
 
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent(), c, SETTINGS, impl);
+		const result = await kvCompact(compactEvent(), c, SETTINGS, impl);
 		assert.ok(result?.compaction);
 		const body = JSON.parse(calls[0].init.body);
 		assert.deepEqual(body.messages[p.messages.length], encodeMessages([finalReply])[0]);
@@ -1351,7 +1351,7 @@ describe("settings", () => {
 	let dir: string;
 	let saved: string | undefined;
 	beforeEach(() => {
-		dir = mkdtempSync(join(tmpdir(), "hot-compact-"));
+		dir = mkdtempSync(join(tmpdir(), "kv-compact-"));
 		saved = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = dir;
 	});
@@ -1362,7 +1362,7 @@ describe("settings", () => {
 	});
 
 	const values = ({ enabled, reasoning, maxTokens, minTokens, dropRetriedFailures }: any) => ({ enabled, reasoning, maxTokens, minTokens, dropRetriedFailures });
-	const write = (block: any) => writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-hot-compact": block }));
+	const write = (block: any) => writeFileSync(join(dir, "settings.json"), JSON.stringify({ "pi-kv-compact": block }));
 	const halogen = { provider: "halogen-flash-server", id: "halogen-qwen3.8-flash-next" };
 	const spark = { provider: "llamacpp-n5", id: "Spark_X2.5_4B-Q8_0-256K_1" };
 
@@ -1381,7 +1381,7 @@ describe("settings", () => {
 		write({ summarize_kept: "yes" });
 		assert.equal(readSettings().summarizeKept, false, "a non-boolean is ignored");
 	});
-	it("reads the pi-hot-compact block and ignores bad values", () => {
+	it("reads the pi-kv-compact block and ignores bad values", () => {
 		write({ enabled: false, reasoning: "off", max_tokens: 4096, min_tokens: 8192, drop_retried_failures: false });
 		assert.deepEqual(values(readSettings()), { enabled: false, reasoning: "off", maxTokens: 4096, minTokens: 8192, dropRetriedFailures: false });
 		assert.equal(readSettings().sources.maxTokens, "settings");
@@ -1401,7 +1401,7 @@ describe("settings", () => {
 		const c = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(handlers, c);
 		const { impl, calls } = goodStream();
-		const result = await hotCompact(compactEvent({ preparation: { tokensBefore: 999_500 } }), c, { ...SETTINGS, minTokens: 0 }, impl);
+		const result = await kvCompact(compactEvent({ preparation: { tokensBefore: 999_500 } }), c, { ...SETTINGS, minTokens: 0 }, impl);
 		assert.equal(result, undefined, "no room is no room");
 		assert.equal(calls.length, 0);
 		assert.match(c.messages.at(-1)!, /below min_tokens 0\)/);
@@ -1411,14 +1411,14 @@ describe("settings", () => {
 		const c2 = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(h2, c2);
 		const { impl: i2, calls: calls2 } = goodStream();
-		const ok = await hotCompact(compactEvent({ preparation: { tokensBefore: 998_000 } }), c2, { ...SETTINGS, minTokens: 0 }, i2);
+		const ok = await kvCompact(compactEvent({ preparation: { tokensBefore: 998_000 } }), c2, { ...SETTINGS, minTokens: 0 }, i2);
 		assert.ok(ok?.compaction, c2.messages.join("\n"));
 		assert.equal(summaryBody(calls2).max_completion_tokens, 976, "the cap is the room, small as it is");
 		resetState();
 		const { handlers: h3 } = wire();
 		const c3 = ctx({ model: { ...ctx().model, contextWindow: 1_000_000, maxTokens: 384_000 } });
 		captureTurn(h3, c3);
-		const same = await hotCompact(compactEvent({ preparation: { tokensBefore: 998_000 } }), c3, SETTINGS, goodStream().impl);
+		const same = await kvCompact(compactEvent({ preparation: { tokensBefore: 998_000 } }), c3, SETTINGS, goodStream().impl);
 		assert.equal(same, undefined, "and the default 12,288 floor refuses the same room");
 	});
 	it("matches globs on provider/model", () => {
@@ -1500,15 +1500,15 @@ describe("settings", () => {
 	});
 });
 
-describe("/hot-compact", () => {
+describe("/kv-compact", () => {
 	let dir: string;
 	let cwd: string;
 	let saved: string | undefined;
 	const settingsFile = () => join(dir, "settings.json");
 	beforeEach(() => {
 		resetState();
-		dir = mkdtempSync(join(tmpdir(), "hot-compact-"));
-		cwd = mkdtempSync(join(tmpdir(), "hot-compact-cwd-"));
+		dir = mkdtempSync(join(tmpdir(), "kv-compact-"));
+		cwd = mkdtempSync(join(tmpdir(), "kv-compact-cwd-"));
 		saved = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = dir;
 	});
@@ -1523,7 +1523,7 @@ describe("/hot-compact", () => {
 		const { handlers, commands } = wire();
 		const c = ctx({ cwd, getContextUsage: () => ({ tokens: 40_000, percent: 40, contextWindow: 100_000 }), ...over });
 		captureTurn(handlers, c);
-		await commands.get("hot-compact").handler(args, c);
+		await commands.get("kv-compact").handler(args, c);
 		return c.messages.at(-1)!;
 	};
 
@@ -1539,7 +1539,7 @@ describe("/hot-compact", () => {
 		for (const args of ["", "status", "  status  "]) {
 			const out = await run(args);
 			assert.match(out, /captured request: m1 on openai-completions, 2 messages, 1 since/);
-			assert.match(out, /pi-hot-compact for p1\/m1: enabled, reasoning inherit, max_tokens 16384, min_tokens 12288, drop_retried_failures true/);
+			assert.match(out, /pi-kv-compact for p1\/m1: enabled, reasoning inherit, max_tokens 16384, min_tokens 12288, drop_retried_failures true/);
 			assert.match(out, /this session: no compactions yet/);
 		}
 	});
@@ -1562,7 +1562,7 @@ describe("/hot-compact", () => {
 	});
 
 	it("status shows where each setting comes from, and the model's profile", async () => {
-		writeFileSync(settingsFile(), JSON.stringify({ "pi-hot-compact": { models: { "*spark*": { max_tokens: 6000, min_tokens: 3000 } } } }));
+		writeFileSync(settingsFile(), JSON.stringify({ "pi-kv-compact": { models: { "*spark*": { max_tokens: 6000, min_tokens: 3000 } } } }));
 		const out = await run("status", { model: { ...ctx().model, provider: "llamacpp-n5", id: "Spark_X2.5_4B-Q8_0-256K_1" } });
 		assert.match(
 			out,
@@ -1574,7 +1574,7 @@ describe("/hot-compact", () => {
 	it("help, and an unknown option, list the options", async () => {
 		for (const args of ["help", "bogus"]) {
 			const out = await run(args);
-			for (const option of ["[status]", "threshold", "threshold 75%", "help"]) assert.ok(out.includes(`/hot-compact ${option}`), option);
+			for (const option of ["[status]", "threshold", "threshold 75%", "help"]) assert.ok(out.includes(`/kv-compact ${option}`), option);
 			// The settings the command documents, with the floor's default and how to drop it.
 			assert.match(out, /max_tokens caps the summary request; min_tokens \(12,288\) is the least room the window must leave/);
 			assert.match(out, /below which the hot path falls back to pi's own compaction\. min_tokens 0 drops the floor;/);
@@ -1585,7 +1585,7 @@ describe("/hot-compact", () => {
 
 	it("completes the subcommands", () => {
 		const { commands } = wire();
-		const complete = commands.get("hot-compact").getArgumentCompletions;
+		const complete = commands.get("kv-compact").getArgumentCompletions;
 		assert.deepEqual(complete("th").map((i: any) => i.value), ["threshold"]);
 		assert.equal(complete("zz"), null);
 	});
@@ -1625,7 +1625,7 @@ describe("/hot-compact", () => {
 		const warned = await run("threshold");
 		assert.match(warned, /at the trigger the room is 6,976 tokens, so the cap is 6,976/);
 		assert.match(warned, /warning: only 6,976 tokens are left for the summary at this threshold, below min_tokens 12,288/);
-		assert.match(warned, /\/hot-compact threshold 86% or lower leaves room/); // (100,000 − 12,288 − 1,024) / 100,000
+		assert.match(warned, /\/kv-compact threshold 86% or lower leaves room/); // (100,000 − 12,288 − 1,024) / 100,000
 		// Exactly the floor is enough.
 		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 13_312 } }));
 		assert.doesNotMatch(await run("threshold"), /warning/);
@@ -1666,7 +1666,7 @@ describe("/hot-compact", () => {
 		const tiny = { ...ctx().model, contextWindow: 25_600 };
 		writeFileSync(settingsFile(), JSON.stringify({ compaction: { reserveTokens: 12_000 } }));
 		const out = await run("threshold", { model: tiny });
-		assert.match(out, /\/hot-compact threshold 48% or lower leaves room/);
+		assert.match(out, /\/kv-compact threshold 48% or lower leaves room/);
 		const smaller = await run("threshold", { model: { ...tiny, contextWindow: 13_000 } });
 		assert.match(smaller, /no threshold of a 13,000-token window leaves it: lower min_tokens or pick a larger window/);
 	});
@@ -1693,12 +1693,12 @@ describe("/hot-compact", () => {
 		chmodSync(settingsFile(), 0o600);
 		const victim = join(cwd, "victim");
 		writeFileSync(victim, "untouched");
-		symlinkSync(victim, `${settingsFile()}.hot-compact.tmp`); // the old, predictable name
+		symlinkSync(victim, `${settingsFile()}.kv-compact.tmp`); // the old, predictable name
 		await run("threshold 75%");
 		assert.equal(statSync(settingsFile()).mode & 0o777, 0o600);
 		assert.equal(readFileSync(victim, "utf8"), "untouched");
 		assert.equal(JSON.parse(readFileSync(settingsFile(), "utf8")).compaction.modelOverrides["p1/m1"].reserveTokens, 25_000);
-		assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp") && f !== "settings.json.hot-compact.tmp"), [], "no temp file is left");
+		assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp") && f !== "settings.json.kv-compact.tmp"), [], "no temp file is left");
 	});
 
 	it("threshold N% creates the settings file, and says when a project setting still wins", async () => {
@@ -1713,7 +1713,7 @@ describe("/hot-compact", () => {
 		for (const bad of ["0%", "100%", "150", "abc", "-5%"]) assert.match(await run(`threshold ${bad}`), /not a threshold/);
 		assert.equal(existsSync(settingsFile()), false);
 		writeFileSync(settingsFile(), "{ broken");
-		assert.match(await run("threshold 75%"), /^\/hot-compact threshold: /);
+		assert.match(await run("threshold 75%"), /^\/kv-compact threshold: /);
 		assert.equal(readFileSync(settingsFile(), "utf8"), "{ broken");
 		assert.match(await run("threshold", { model: undefined }), /no model selected/);
 	});
@@ -1728,8 +1728,8 @@ describe("/hot-compact", () => {
 
 	it("status reports statistics from the session's compactions and fallbacks", async () => {
 		const entries = [
-			{ type: "compaction", fromHook: true, tokensBefore: 400_000, details: { hotCompact: { promptTokens: 401_000, cachedTokens: 400_000, completionTokens: 5000, ms: 60_000 } } },
-			{ type: "compaction", fromHook: true, tokensBefore: 300_000, details: { hotCompact: { promptTokens: 301_000, cachedTokens: 299_000, completionTokens: 3000, ms: 30_000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 400_000, details: { kvCompact: { promptTokens: 401_000, cachedTokens: 400_000, completionTokens: 5000, ms: 60_000 } } },
+			{ type: "compaction", fromHook: true, tokensBefore: 300_000, details: { kvCompact: { promptTokens: 301_000, cachedTokens: 299_000, completionTokens: 3000, ms: 30_000 } } },
 			{ type: "custom", customType: FALLBACK_ENTRY, data: { reason: "no request captured in this process" } },
 			{ type: "compaction", fromHook: false, tokensBefore: 500_000, usage: { input: 86_870, output: 6135, cacheRead: 64 } },
 			{ type: "custom", customType: FALLBACK_ENTRY, data: { reason: "no request captured in this process" } },

@@ -20,7 +20,7 @@ request is cut there, the messages pi keeps word for word are left out, and the 
 they follow the summary. A split turn's prefix is summarized along with the rest, not on its own.
 The cut is made only where pi's messages to summarize, encoded the way pi-ai encodes them, match
 the captured request exactly; otherwise the summary covers the whole conversation, kept messages
-included, as it did before. The `[hot-compact]` transcript line, expanded with Ctrl+O, says
+included, as it did before. The `[kv-compact]` transcript line, expanded with Ctrl+O, says
 which one happened, and why.
 
 The cut request is a prefix of the one the server cached, so servers that reuse any matching

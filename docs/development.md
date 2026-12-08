@@ -36,5 +36,5 @@ summary request with a *different* cap reads nothing back; real Anthropic keys t
 prompt prefix and not on `max_tokens`. The tests keep the cap equal to the captured value so the
 settings segment is unchanged.
 
-Against the real service, `/hot-compact status` after a compaction shows the reuse; the check that
+Against the real service, `/kv-compact status` after a compaction shows the reuse; the check that
 nothing diverged is the `encoder checks` line, which should read `N matched, 0 differed`.

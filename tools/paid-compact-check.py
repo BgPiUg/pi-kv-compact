@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forced /compact on a real model, with pi-hot-compact loaded: did the hot path run, and did the
+"""Forced /compact on a real model, with pi-kv-compact loaded: did the hot path run, and did the
 provider reuse the cache?
 
     tools/paid-compact-check.py MODEL [--thinking LEVEL] [--files N] [--mock URL | --local] [--turns]
@@ -15,7 +15,7 @@ own such as halogen-flash-server.
 
 --turns reads one file per prompt instead of all of them in one, so pi's cut point falls between
 turns: the first file's codeword is then only in the summary, and with the cut on, the summary
-request stops at that point (details.hotCompact.cutAt). --settings sets the pi-hot-compact block,
+request stops at that point (details.kvCompact.cutAt). --settings sets the pi-kv-compact block,
 e.g. '{"summarize_kept": true}' for the whole-conversation summary to compare against.
 """
 from __future__ import annotations
@@ -125,7 +125,7 @@ def main() -> int:
     store = Path.home() / ".pi/agent/models-store.json"
     if store.exists():
         (agent / "models-store.json").write_text(store.read_text())
-    (agent / "settings.json").write_text(json.dumps({"pi-hot-compact": json.loads(a.settings)}))
+    (agent / "settings.json").write_text(json.dumps({"pi-kv-compact": json.loads(a.settings)}))
     if a.local:
         (agent / "models.json").symlink_to(Path.home() / ".pi/agent/models.json")
     else:
@@ -153,8 +153,8 @@ def main() -> int:
         print("tokensBefore:", data.get("tokensBefore"), "estimatedTokensAfter:", data.get("estimatedTokensAfter"))
         print("usage:", json.dumps(data.get("usage")))
         print("details:", json.dumps(details)[:800])
-        hot = bool(details.get("hotCompact"))
-        hc = details.get("hotCompact") or {}
+        hot = bool(details.get("kvCompact"))
+        hc = details.get("kvCompact") or {}
         rpc.prompt("What was the codeword in each of the files? List them in order, one per line.")
         answer = rpc.last_assistant_text()
         print("answer:", answer.strip())
@@ -171,7 +171,7 @@ def main() -> int:
             print("covered              : " + (f"up to pi's cut point, the first {hc['cutAt']} of {hc.get('capturedMessages')} captured messages"
                                                 if "cutAt" in hc else f"the whole conversation ({hc.get('whole')})"))
         print(f"codewords recalled   : {len(words) - len(missing)}/{len(words)}" + (f" (missing {missing})" if missing else ""))
-        fb = [l for l in rpc.err if "hot-compact" in l]
+        fb = [l for l in rpc.err if "kv-compact" in l]
         print("extension stderr     :", fb[-3:] or "-")
         return 0 if (hot and not missing) else 1
     finally:

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import piHotCompact, { hotCompact, resetState, state } from "../extensions/index.ts";
+import piKvCompact, { kvCompact, resetState, state } from "../extensions/index.ts";
 import { type Mock, startMock } from "./mock.ts";
 
 const SETTINGS = { enabled: true, reasoning: "inherit" as const, maxTokens: 4096, minTokens: 12288, dropRetriedFailures: true };
@@ -60,7 +60,7 @@ async function compactAfterTurn(opts: {
 		customInstructions: opts.customInstructions,
 		signal: new AbortController().signal,
 	};
-	const result = await hotCompact(event, opts.ctx, opts.settings ?? SETTINGS);
+	const result = await kvCompact(event, opts.ctx, opts.settings ?? SETTINGS);
 	const logged = (await opts.mock.requests()).filter((r: any) => r.path === "/v1/chat/completions");
 	return { result, summaryRequest: logged.at(-1), turnRequests: logged.length };
 }
@@ -82,7 +82,7 @@ describe("against mock_llm", () => {
 
 	const wire = (model: any) => {
 		const handlers = new Map<string, Function>();
-		piHotCompact({ on: (name: string, fn: Function) => handlers.set(name, fn) });
+		piKvCompact({ on: (name: string, fn: Function) => handlers.set(name, fn) });
 		const messages: string[] = [];
 		const c: any = {
 			messages,
@@ -98,7 +98,7 @@ describe("against mock_llm", () => {
 		const { handlers, c } = wire({ contextWindow: 100_000 });
 		const { result, summaryRequest, turnRequests } = await compactAfterTurn({ mock, handlers, ctx: c, tokensBefore: 1000 });
 		assert.ok(result?.compaction, "a hot compaction, not a fallback");
-		const hc = result.compaction.details.hotCompact;
+		const hc = result.compaction.details.kvCompact;
 		assert.equal(turnRequests, 2, "the agent turn and the summary");
 		const turnPrompt = (await mockRequests()).filter((r: any) => r.path === "/v1/chat/completions")[0].usage.prompt_tokens;
 		// The whole turn prompt is reused (the mock's llama slot also keeps the reply, which the
@@ -143,9 +143,9 @@ describe("against mock_llm", () => {
 			branchEntries: [],
 			signal: new AbortController().signal,
 		};
-		const result = await hotCompact(event, c, SETTINGS);
+		const result = await kvCompact(event, c, SETTINGS);
 		assert.ok(result?.compaction, c.messages.join("\n"));
-		const hc = result.compaction.details.hotCompact;
+		const hc = result.compaction.details.kvCompact;
 		assert.equal(hc.cutAt, 3);
 		const logged = (await mockRequests()).filter((r: any) => r.path === "/v1/chat/completions");
 		assert.deepEqual(logged.at(-1).body.messages.slice(0, 3), second.slice(0, 3), "the summary request is the second turn cut after the first answer");
@@ -170,8 +170,8 @@ describe("against mock_llm", () => {
 		});
 		assert.ok(result?.compaction, `the summary is hot at pi's default reserve: ${c.messages.join("\n")}`);
 		assert.equal(summaryRequest.body.max_completion_tokens, 15_360, "the request carries the capped max_tokens");
-		assert.equal(result.compaction.details.hotCompact.maxTokens, 15_360);
-		assert.equal(result.compaction.details.hotCompact.reasoning, "inherit");
+		assert.equal(result.compaction.details.kvCompact.maxTokens, 15_360);
+		assert.equal(result.compaction.details.kvCompact.reasoning, "inherit");
 	});
 
 	it("a window with less room than min_tokens falls back, and sends nothing", async () => {
@@ -202,7 +202,7 @@ describe("against mock_llm", () => {
 		});
 		assert.ok(result?.compaction, "the reasoning reply is still a usable summary");
 		assert.equal(summaryRequest.scenario, "reasoning", "the mock ran the reasoning scenario");
-		const hc = result.compaction.details.hotCompact;
+		const hc = result.compaction.details.kvCompact;
 		assert.ok(hc.reasoningChars > 0, `reasoning characters were counted: ${hc.reasoningChars}`);
 		assert.equal(hc.reasoningTokens, undefined, "the mock reports no reasoning token count");
 		assert.equal(hc.summaryTokens, undefined, "so the summary cannot be split out of the total");
@@ -250,7 +250,7 @@ describe("against mock_llm --engine deepseek", () => {
 	/** The same wiring as above, for the DeepSeek model pi-workflow-research runs. */
 	const wireDs = () => {
 		const handlers = new Map<string, Function>();
-		piHotCompact({ on: (name: string, fn: Function) => handlers.set(name, fn) });
+		piKvCompact({ on: (name: string, fn: Function) => handlers.set(name, fn) });
 		const messages: string[] = [];
 		const c: any = {
 			messages,
@@ -311,7 +311,7 @@ describe("against mock_llm --engine deepseek", () => {
 			settings: { ...SETTINGS, maxTokens: 16_384 },
 			payload: dsPayload(),
 		});
-		const hc = result.compaction.details.hotCompact;
+		const hc = result.compaction.details.kvCompact;
 		const reported = summaryRequest.usage.prompt_tokens_details.cached_tokens;
 		assert.equal(typeof reported, "number", "the engine reports reuse in prompt_tokens_details.cached_tokens");
 		assert.equal(hc.cachedTokens, reported, "the extension read that field, not another one");
@@ -339,7 +339,7 @@ describe("against mock_llm --engine deepseek", () => {
 			payload: dsPayload(),
 		});
 		assert.ok(result?.compaction, messages.join("\n"));
-		const hc = result.compaction.details.hotCompact;
+		const hc = result.compaction.details.kvCompact;
 		assert.ok(hc.reasoningChars > 0, `reasoning streamed: ${hc.reasoningChars} chars`);
 		assert.equal(typeof hc.reasoningTokens, "number", "the engine reported the reasoning in tokens");
 		assert.ok(hc.reasoningTokens > 0);

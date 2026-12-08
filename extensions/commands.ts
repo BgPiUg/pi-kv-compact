@@ -1,5 +1,5 @@
 /**
- * Helpers for the /hot-compact command: the compaction threshold, which is pi's own
+ * Helpers for the /kv-compact command: the compaction threshold, which is pi's own
  * setting (`compaction.reserveTokens`, per model under `compaction.modelOverrides`),
  * and statistics read back from the session's compaction entries.
  */
@@ -16,7 +16,7 @@ export const PI_DEFAULT_RESERVE = 16384;
 export const SUMMARY_SLACK = 1024;
 
 /** customType of the session entry recorded when the hot path falls back to pi's compaction. */
-export const FALLBACK_ENTRY = "hot-compact-fallback";
+export const FALLBACK_ENTRY = "kv-compact-fallback";
 
 /**
  * customType of the session entry recorded when the hot path produces a summary.
@@ -27,13 +27,13 @@ export const FALLBACK_ENTRY = "hot-compact-fallback";
  * cannot show: the cache reuse and the summary/reasoning split. Custom entries do not enter the LLM
  * context, so it costs nothing.
  */
-export const RESULT_ENTRY = "hot-compact-result";
+export const RESULT_ENTRY = "kv-compact-result";
 
 export const HELP = [
-	"/hot-compact [status]        state, settings and this session's compaction statistics",
-	"/hot-compact threshold       when pi compacts with the current model, and the cap the summary gets there",
-	"/hot-compact threshold 75%   compact at 75% of the context window (saved in settings.json)",
-	"/hot-compact help            this list",
+	"/kv-compact [status]        state, settings and this session's compaction statistics",
+	"/kv-compact threshold       when pi compacts with the current model, and the cap the summary gets there",
+	"/kv-compact threshold 75%   compact at 75% of the context window (saved in settings.json)",
+	"/kv-compact help            this list",
 	"",
 	"max_tokens caps the summary request; min_tokens (12,288) is the least room the window must leave",
 	"for it, below which the hot path falls back to pi's own compaction. min_tokens 0 drops the floor;",
@@ -43,7 +43,7 @@ export const HELP = [
 export const SUBCOMMANDS = [
 	{ value: "status", label: "status", description: "state, settings and compaction statistics" },
 	{ value: "threshold", label: "threshold", description: "show or set when pi compacts (e.g. threshold 75%)" },
-	{ value: "help", label: "help", description: "list the /hot-compact options" },
+	{ value: "help", label: "help", description: "list the /kv-compact options" },
 ];
 
 export function agentDir(): string {
@@ -222,7 +222,7 @@ export function describeThreshold(
 		const room = `warning: only ${fmt(trigger.room)} tokens are left for the summary at this threshold, below min_tokens ${fmt(settings.minTokens)}: ` + "the hot path falls back and pi's compaction runs instead";
 		// With the floor already at 0 there is nothing left to lower, so the advice is only the window.
 		const advice = settings.minTokens > 0 ? "lower min_tokens or pick a larger window" : "pick a larger window";
-		lines.push(fits >= 1 ? `${room}; /hot-compact threshold ${fits}% or lower leaves room` : `${room}, and no threshold of a ${fmt(t.window)}-token window leaves it: ${advice}`);
+		lines.push(fits >= 1 ? `${room}; /kv-compact threshold ${fits}% or lower leaves room` : `${room}, and no threshold of a ${fmt(t.window)}-token window leaves it: ${advice}`);
 	}
 	return lines.join("\n");
 }
@@ -292,7 +292,7 @@ export function setThreshold(model: any, fraction: number, cwd: string): { reser
 		settings.compaction.modelOverrides[key] = { ...settings.compaction.modelOverrides[key], reserveTokens: reserve };
 		// A fresh name, created exclusively (an existing file or symlink there fails), with
 		// the settings file's own mode, so the rename neither follows a link nor widens it.
-		const tmp = `${file}.hot-compact.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+		const tmp = `${file}.kv-compact.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 		const mode = existsSync(file) ? statSync(file).mode & 0o777 : 0o644;
 		try {
 			writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`, { flag: "wx", mode });
@@ -312,7 +312,7 @@ export function sessionStats(entries: any[]): string[] {
 	const compactions = entries.filter((e) => e?.type === "compaction");
 	const fallbacks = entries.filter((e) => e?.type === "custom" && e.customType === FALLBACK_ENTRY);
 	if (compactions.length === 0 && fallbacks.length === 0) return ["this session: no compactions yet"];
-	const hot = compactions.filter((e) => e.details?.hotCompact);
+	const hot = compactions.filter((e) => e.details?.kvCompact);
 	const own = compactions.filter((e) => !e.fromHook);
 	const other = compactions.length - hot.length - own.length;
 	const lines = [
@@ -320,7 +320,7 @@ export function sessionStats(entries: any[]): string[] {
 			(other > 0 ? `, ${other} by another extension` : ""),
 	];
 	if (hot.length > 0) {
-		const sum = (f: (h: any) => number) => hot.reduce((acc, e) => acc + (Number(f(e.details.hotCompact)) || 0), 0);
+		const sum = (f: (h: any) => number) => hot.reduce((acc, e) => acc + (Number(f(e.details.kvCompact)) || 0), 0);
 		const prompt = sum((h) => h.promptTokens);
 		const cached = sum((h) => h.cachedTokens);
 		const ms = sum((h) => h.ms);
@@ -328,16 +328,16 @@ export function sessionStats(entries: any[]): string[] {
 		// The summary alone. `completionTokens` covers the reasoning too, so an entry whose split
 		// is unknown (it reasoned, but reported no reasoning tokens) is counted as output, not as
 		// a summary — the same distinction `state.last` draws per compaction.
-		const split = hot.filter((e) => typeof e.details.hotCompact.summaryTokens === "number");
-		const unsplit = hot.filter((e) => typeof e.details.hotCompact.summaryTokens !== "number" && ((e.details.hotCompact.reasoningTokens ?? 0) > 0 || (e.details.hotCompact.reasoningChars ?? 0) > 0));
-		const avg = (list: any[], k: string) => list.reduce((acc, e) => acc + (Number(e.details.hotCompact[k]) || 0), 0) / list.length;
+		const split = hot.filter((e) => typeof e.details.kvCompact.summaryTokens === "number");
+		const unsplit = hot.filter((e) => typeof e.details.kvCompact.summaryTokens !== "number" && ((e.details.kvCompact.reasoningTokens ?? 0) > 0 || (e.details.kvCompact.reasoningChars ?? 0) > 0));
+		const avg = (list: any[], k: string) => list.reduce((acc, e) => acc + (Number(e.details.kvCompact[k]) || 0), 0) / list.length;
 		const summary = split.length > 0 ? avg(split, "summaryTokens") : avg(hot, "completionTokens");
 		const word = split.length === 0 && unsplit.length > 0 ? "output" : "summary";
 		const caveat = split.length > 0 && split.length < hot.length ? ` (the split is known for ${split.length} of ${hot.length})` : "";
-		const reasoned = hot.filter((e) => (e.details.hotCompact.reasoningTokens ?? 0) > 0 || (e.details.hotCompact.reasoningChars ?? 0) > 0);
+		const reasoned = hot.filter((e) => (e.details.kvCompact.reasoningTokens ?? 0) > 0 || (e.details.kvCompact.reasoningChars ?? 0) > 0);
 		let reasoning = "";
 		if (reasoned.length > 0) {
-			const inTokens = reasoned.filter((e) => typeof e.details.hotCompact.reasoningTokens === "number");
+			const inTokens = reasoned.filter((e) => typeof e.details.kvCompact.reasoningTokens === "number");
 			reasoning = inTokens.length > 0 ? ` + ${fmt(avg(inTokens, "reasoningTokens"))} reasoning tokens` : ` + ${fmt(avg(reasoned, "reasoningChars"))} reasoning chars`;
 		}
 		lines.push(
@@ -364,12 +364,12 @@ export function sessionStats(entries: any[]): string[] {
 
 /**
  * The companion line and the expanded rows for a hot compaction, from the compaction entry pi
- * saved. It reads only what `details.hotCompact` recorded, so it describes the compaction that
+ * saved. It reads only what `details.kvCompact` recorded, so it describes the compaction that
  * actually landed. A summary whose split is unknown is called output, as `state.last` and
  * `sessionStats` call it: that count includes the reasoning.
  */
 export function resultEntry(compaction: any): { line: string; rows: string[] } {
-	const h = compaction?.details?.hotCompact ?? {};
+	const h = compaction?.details?.kvCompact ?? {};
 	const num = (v: unknown) => (typeof v === "number" ? v : undefined);
 	const prompt = num(h.promptTokens) ?? 0;
 	const cached = num(h.cachedTokens) ?? 0;

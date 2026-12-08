@@ -1,5 +1,5 @@
 /**
- * pi-hot-compact — compaction summaries that reuse the conversation's KV cache.
+ * pi-kv-compact — compaction summaries that reuse the conversation's KV cache.
  *
  * Pi's default compaction re-serializes the conversation as text and sends it in a
  * fresh request, so the server processes the whole context again. This extension
@@ -136,7 +136,7 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
 }
 
 /**
- * The `pi-hot-compact` block of pi's settings.json, resolved for a model: the defaults, then
+ * The `pi-kv-compact` block of pi's settings.json, resolved for a model: the defaults, then
  * the first built-in profile matching `<provider>/<model id>` (profiles.ts), then the block's
  * own values, then its `models` entry for the model (the exact key, else the first matching
  * glob). Keys: enabled, reasoning ("inherit" or "off"), max_tokens, min_tokens,
@@ -145,7 +145,7 @@ function layer(block: ModelSettings | undefined): Partial<Record<Key, any>> {
 export function readSettings(model?: { provider?: string; id?: string }): Settings {
 	let block: any = {};
 	try {
-		block = JSON.parse(readFileSync(join(agentDir(), "settings.json"), "utf8"))["pi-hot-compact"] ?? {};
+		block = JSON.parse(readFileSync(join(agentDir(), "settings.json"), "utf8"))["pi-kv-compact"] ?? {};
 	} catch {
 		// No settings file, or not JSON: defaults.
 	}
@@ -287,7 +287,7 @@ function notify(ctx: any, message: string, level: "info" | "warning" | "error" =
 		// A stale ctx: fall through to stderr.
 	}
 	// Headless (pi -p): stdout is pi's, stderr is free.
-	console.error(`[hot-compact] ${safe}`);
+	console.error(`[kv-compact] ${safe}`);
 }
 
 /** Module state: one session per process. Exported for tests. */
@@ -427,7 +427,7 @@ function checkEncoding(ctx: any, previous: any, next: any): void {
 	state.checks.mismatched++;
 	if (!state.checks.firstMismatch) {
 		state.checks.firstMismatch = `pi sent ${JSON.stringify(actual).slice(0, 200)} — encoded ${JSON.stringify(encoded).slice(0, 200)}`;
-		notify(ctx, "encoding differs from pi's for this provider; compaction will reuse less cache (see /hot-compact)", "warning");
+		notify(ctx, "encoding differs from pi's for this provider; compaction will reuse less cache (see /kv-compact)", "warning");
 	}
 }
 
@@ -724,16 +724,16 @@ const anthropicPath: HotPath = {
 };
 
 /** The hot path; any error it did not expect falls back to pi's compaction too. */
-export async function hotCompact(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch = fetch): Promise<any> {
+export async function kvCompact(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch = fetch): Promise<any> {
 	try {
-		return await hotCompactOrFail(event, ctx, settings, fetchImpl);
+		return await kvCompactOrFail(event, ctx, settings, fetchImpl);
 	} catch (error) {
 		if (event?.signal?.aborted) return undefined; // pi reports the abort itself
 		return fallBack(ctx, `unexpected error (${error instanceof Error ? error.message : String(error)})`);
 	}
 }
 
-async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch): Promise<any> {
+async function kvCompactOrFail(event: any, ctx: any, settings: Settings, fetchImpl: typeof fetch): Promise<any> {
 	if (!settings.enabled) return undefined;
 	if (event.reason === "overflow") return fallBack(ctx, "context overflow");
 	const payload = state.payload;
@@ -852,7 +852,7 @@ async function hotCompactOrFail(event: any, ctx: any, settings: Settings, fetchI
 			usage: path.usage(outcome, cached, model),
 			details: {
 				...files,
-				hotCompact: {
+				kvCompact: {
 					model: model.id,
 					promptTokens: prompt,
 					cachedTokens: cached,
@@ -890,7 +890,7 @@ function status(ctx: any): string {
 		// No session (an in-memory run): no statistics.
 	}
 	return [
-		`pi-hot-compact${ctx.model?.id ? ` for ${ctx.model.provider}/${ctx.model.id}` : ""}: ` +
+		`pi-kv-compact${ctx.model?.id ? ` for ${ctx.model.provider}/${ctx.model.id}` : ""}: ` +
 			[
 				`${s.enabled ? "enabled" : "disabled"}${from(s, "enabled")}`,
 				`reasoning ${s.reasoning}${from(s, "reasoning")}`,
@@ -908,7 +908,7 @@ function status(ctx: any): string {
 	].join("\n");
 }
 
-/** `/hot-compact threshold [value]`: show pi's compaction threshold for the model, or set it. */
+/** `/kv-compact threshold [value]`: show pi's compaction threshold for the model, or set it. */
 function thresholdCommand(arg: string, ctx: any): string {
 	const model = ctx.model;
 	if (!model) return "no model selected";
@@ -931,7 +931,7 @@ function sessionOf(ctx: any): string | undefined {
 	}
 }
 
-export default function piHotCompact(pi: any): void {
+export default function piKvCompact(pi: any): void {
 	appendEntry = typeof pi.appendEntry === "function" ? (type, data) => pi.appendEntry(type, data) : undefined;
 	pi.on("session_start", () => resetState());
 	// After a compaction or a move in the session tree the captured request is another context.
@@ -941,7 +941,7 @@ export default function piHotCompact(pi: any): void {
 	pi.on("session_compact", (event: any) => {
 		forgetRequest();
 		const entry = event?.compactionEntry;
-		if (!event?.fromExtension || !entry?.details?.hotCompact) return;
+		if (!event?.fromExtension || !entry?.details?.kvCompact) return;
 		try {
 			appendEntry?.(RESULT_ENTRY, resultEntry(entry));
 		} catch {
@@ -992,7 +992,7 @@ export default function piHotCompact(pi: any): void {
 		state.since.push(event.message);
 	});
 
-	pi.on("session_before_compact", (event: any, ctx: any) => hotCompact(event, ctx, readSettings(ctx.model)));
+	pi.on("session_before_compact", (event: any, ctx: any) => kvCompact(event, ctx, readSettings(ctx.model)));
 
 	// Companion transcript entries. Pi's `[compaction]` line is rendered by a hardcoded core
 	// component that sees only `tokensBefore`, and `getEntryRenderer` is consulted only for
@@ -1002,8 +1002,8 @@ export default function piHotCompact(pi: any): void {
 		const d = entry?.data ?? {};
 		const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
 		const label = isFallback
-			? theme.fg("customMessageLabel", "\x1b[1m[hot-compact fell back]\x1b[22m")
-			: theme.fg("customMessageLabel", "\x1b[1m[hot-compact]\x1b[22m");
+			? theme.fg("customMessageLabel", "\x1b[1m[kv-compact fell back]\x1b[22m")
+			: theme.fg("customMessageLabel", "\x1b[1m[kv-compact]\x1b[22m");
 		box.addChild(new Text(`${label} ${theme.fg(isFallback ? "warning" : "customMessageText", terminalSafe(d.line ?? d.reason ?? ""))}`, 0, 0));
 		if (opts?.expanded) {
 			for (const row of Array.isArray(d.rows) ? d.rows : []) {
@@ -1015,8 +1015,8 @@ export default function piHotCompact(pi: any): void {
 	pi.registerEntryRenderer?.(RESULT_ENTRY, companionRenderer(false));
 	pi.registerEntryRenderer?.(FALLBACK_ENTRY, companionRenderer(true));
 
-	pi.registerCommand?.("hot-compact", {
-		description: "pi-hot-compact: status (default), threshold [N%], help",
+	pi.registerCommand?.("kv-compact", {
+		description: "pi-kv-compact: status (default), threshold [N%], help",
 		getArgumentCompletions: (prefix: string) => {
 			const items = SUBCOMMANDS.filter((c) => c.value.startsWith(prefix.trim()));
 			return items.length > 0 ? items : null;
@@ -1034,7 +1034,7 @@ export default function piHotCompact(pi: any): void {
 					level = "warning";
 				}
 			} catch (error) {
-				text = `/hot-compact ${sub}: ${error instanceof Error ? error.message : String(error)}`;
+				text = `/kv-compact ${sub}: ${error instanceof Error ? error.message : String(error)}`;
 				level = "error";
 			}
 			notify(ctx, text, level);

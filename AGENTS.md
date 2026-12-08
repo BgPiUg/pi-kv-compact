@@ -66,8 +66,8 @@ evidence: a test or script that shows the claimed failure through pi's real code
 - **A mid-conversation `system` message (tools added or removed) makes the hot path fall
   back.** This is correct: the captured request's tool list is stale, and pi-ai folds such
   messages into the start of the prompt. docs/fallbacks.md lists it, and a test covers it.
-- **The `pi-hot-compact` settings block is read from the global settings.json only.** This is
-  intentional and documented: `/hot-compact` writes the global file, and a project override
+- **The `pi-kv-compact` settings block is read from the global settings.json only.** This is
+  intentional and documented: `/kv-compact` writes the global file, and a project override
   would hide its writes.
 - **Inventing `max_completion_tokens` when pi sent no cap.** This can't happen: pi always
   sends a cap (`simple-options.js`, `model.maxTokens`), so the body inherits pi's own field. A
@@ -77,7 +77,7 @@ evidence: a test or script that shows the claimed failure through pi's real code
   for over 10 s, and the write takes milliseconds.
 - **Message and error excerpts stored in fallback entries.** The session file already
   holds the whole conversation, so the excerpts disclose nothing new, and they make
-  `/hot-compact status` useful.
+  `/kv-compact status` useful.
 - **A later extension that replaces the request body isn't seen.** `before_provider_request`
   only shows the body as it is when this handler runs; nothing later is observable. docs/how-it-works.md
   documents this.
