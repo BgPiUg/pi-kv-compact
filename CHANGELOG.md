@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0 (2026-12-08)
+
+- Renamed the public names to match the package: the settings block is
+  `pi-kv-compact` (was `pi-hot-compact`), the command is `/kv-compact` (was
+  `/hot-compact`), the entry types are `kv-compact-result`/`kv-compact-fallback`,
+  and the compaction details field is `details.kvCompact`. Existing settings
+  blocks and old session entries are not migrated.
+- Declared the tested range: pi `>=1.7.0 <2.0.0` and Node `>=22.19` (pi's own
+  floor). The suite passes on pi 1.7.0 and 1.8.0 with Node 22.23 and 24.22 in
+  Fedora 45 containers.
+- Added `tsc --noEmit` for the extension sources and `tools/verify-matrix.sh`.
+- Added [Security](docs/security.md) and the 1.0.0 TODO list, and narrowed the
+  provider claims to the ones with a live check.
+
 ## 0.1.4 (2026-12-08)
 
 - Credential-looking captured headers beyond the named set (`cf-aig-authorization`,
