@@ -24,8 +24,8 @@ failures and what keeps the replay exact.
 | anything else | no | falls back to pi's compaction, naming the API |
 
 Other Chat Completions providers (OpenAI, OpenRouter, Kimi) are expected to work by shape
-but have no live check yet; direct Anthropic is in the same position. [TODO](TODO.md)
-lists them.
+but have no live check yet; direct Anthropic is in the same position. The
+[TODO](https://github.com/BgPiUg/pi-kv-compact/blob/master/TODO.md) lists them.
 
 ## Install
 

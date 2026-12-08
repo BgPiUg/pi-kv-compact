@@ -6,12 +6,12 @@ not protect against.
 ## What leaves the machine
 
 - **The summary request.** It is the last request pi sent for the current model, replayed to
-  the same endpoint (`auth.baseUrl ?? model.baseUrl`), plus the messages since then and a
-  summary instruction. The conversation therefore goes only to the provider pi already sent
-  it to.
+  the same endpoint (`auth.baseUrl ?? model.baseUrl`), plus the messages since then (or cut
+  at pi's cut point when that can be verified) and a summary instruction. The conversation
+  therefore goes only to the provider pi already sent it to.
 - **The model-list probe.** Only when `reasoning: "off"` is set on an `openai-completions`
-  model, one `GET {base}/models` goes to the same endpoint to see whether the server is
-  llama.cpp.
+  model, a `GET {base}/models` goes to the same endpoint to see whether the server is
+  llama.cpp. It is asked once per base URL and model, and again after a transient failure.
 - Nothing else. There is no telemetry, no analytics and no other network destination.
 
 The summary request and the probe do not follow redirects: a 3xx is a failed request. This
@@ -27,7 +27,7 @@ matters because fetch keeps `x-api-key` across a cross-origin redirect and re-se
   credential (`cf-aig-authorization`, `x-amz-security-token`, `private-token`, ...).
 - A Claude Code OAuth token (`sk-ant-oat...`) is refused: pi-ai pairs it with a tool-name
   rewrite the replay would not carry.
-- `content-length`, `host` and hop-by-hop headers are dropped.
+- `content-length`, `host`, `connection`, `keep-alive` and `transfer-encoding` are dropped.
 
 The name-based filter is a heuristic, not a guarantee: a credential under a name with none
 of those words would be replayed. The request is pinned to the same provider and model, and
